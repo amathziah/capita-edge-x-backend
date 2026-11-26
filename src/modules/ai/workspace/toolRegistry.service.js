@@ -8,7 +8,7 @@ const TOOL_DEFINITIONS = {
     get_dashboard_snapshot: {
         id: 'get_dashboard_snapshot',
         label: 'Business Snapshot',
-        description: 'Retrieves high-level summary statistics including total revenue, profit margin, number of customers, and cash safe-to-spend. Use for questions about profit, net revenue, or cash runway.',
+        description: 'Retrieves all-time paid-invoice and recorded-expense totals plus customer and receivables counts. Not a monthly/quarterly report, formal profit calculation, or verified cash balance.',
         uiComponent: null,
         category: 'business_health'
     },
@@ -36,7 +36,7 @@ const TOOL_DEFINITIONS = {
     get_expense_workspace: {
         id: 'get_expense_workspace',
         label: 'Expense Workspace',
-        description: 'Retrieves expense patterns, recent spending, top expense categories, and total outflows. Use for ANY query mentioning expenses, cost, spend, vendor bills, or outflows.',
+        description: 'Retrieves all-record expense totals plus separate current-month, current-quarter, and all-time category breakdowns. Use for queries mentioning expense, cost, spend, vendor bills, or outflows. Always label the period for totals and category amounts.',
         uiComponent: 'ai_domain_expenses',
         category: 'expenses'
     },
@@ -79,14 +79,14 @@ const TOOL_DEFINITIONS = {
     get_cash_flow_trend: {
         id: 'get_cash_flow_trend',
         label: 'Cash Flow Trend',
-        description: 'Analyzes cash flow over time showing incoming vs outgoing trends. Use for questions about cash trend, growing or declining cash position.',
+        description: 'Summarizes recorded completed payments and expenses for the requested month, current quarter, or rolling three calendar months. It does not establish bank balance or cash on hand.',
         uiComponent: null,
         category: 'cash_flow'
     },
     get_profitability_analysis: {
         id: 'get_profitability_analysis',
         label: 'Profitability Analysis',
-        description: 'Calculates profit margins, revenue vs expense ratios, and profitability trends. Use for questions about profit, margins, or financial performance.',
+        description: 'Checks whether reliable profit analysis is available. Current records do not contain a complete accounting ledger, so do not infer formal profit or margin from invoice and expense totals.',
         uiComponent: null,
         category: 'business_health'
     },
@@ -100,7 +100,7 @@ const TOOL_DEFINITIONS = {
     get_expense_category_breakdown: {
         id: 'get_expense_category_breakdown',
         label: 'Expense Category Breakdown',
-        description: 'Shows detailed breakdown of expenses by category with trends. Use for detailed expense analysis by category.',
+        description: 'Returns current-month, current-quarter, and all-time expense categories separately. Use for category analysis and label each amount with its period.',
         uiComponent: 'ai_domain_expenses',
         category: 'expenses'
     },
@@ -121,7 +121,7 @@ const TOOL_DEFINITIONS = {
     predict_cash_shortfall: {
         id: 'predict_cash_shortfall',
         label: 'Cash Shortfall Predictor',
-        description: 'Predicts whether the business will face a cash shortfall in the next 30 days based on overdue receivables, expected payments, and upcoming expenses. Use for questions about cash runway, "will I run out of money", "can I afford X", or "what is my cash position next month".',
+        description: 'Checks whether a reliable 30-day cash forecast is possible. A verified current or opening cash balance is required; do not produce a forecast without it.',
         uiComponent: null,
         category: 'cash_flow'
     },
@@ -277,7 +277,7 @@ class AIToolRegistryService {
             case 'get_payment_patterns':
                 return this.getPaymentPatterns(organizationId);
             case 'get_cash_flow_trend':
-                return this.getCashFlowTrend(organizationId);
+                return this.getCashFlowTrend(organizationId, context.query || '');
             case 'get_profitability_analysis':
                 return this.getProfitabilityAnalysis(organizationId);
             case 'get_customer_payment_history':
@@ -300,53 +300,12 @@ class AIToolRegistryService {
     }
 
     async predictCashShortfall(organizationId) {
-        const [invoices, payments, expenses, snapshot] = await Promise.all([
-            aiReadModelService.getInvoiceWorkspace(organizationId),
-            aiReadModelService.getPaymentWorkspace(organizationId),
-            aiReadModelService.getExpenseWorkspace(organizationId),
-            aiReadModelService.getDashboardSnapshot(organizationId)
-        ]);
-
-        const cashOnHand = toDecimal(snapshot?.data?.safeToSpend?.cashOnHand || 0);
-        const safeToSpend = toDecimal(snapshot?.data?.safeToSpend?.safeToSpend || 0);
-
-        // Expected cash inflows: invoices due in next 30 days
-        const today = new Date();
-        const in30Days = new Date(today.getTime() + 30 * 24 * 60 * 60 * 1000);
-        const overdueAmount = invoices?.data?.summary?.overdueAmount || 0;
-        const totalOutstanding = invoices?.data?.summary?.totalOutstanding || 0;
-        const expectedInflows = toDecimal(totalOutstanding).mul('0.6'); // conservative 60% collection rate
-
-        // Expected outflows: avg monthly expenses projected forward
-        const monthlyBurn = expenses?.data?.summary?.spendThisMonth || 0;
-        const projectedOutflows = toDecimal(monthlyBurn);
-
-        const netCash30Days = cashOnHand.plus(expectedInflows).minus(projectedOutflows);
-        const isShortfall = netCash30Days.isNegative();
-        const shortfallAmount = isShortfall ? netCash30Days.abs() : toDecimal(0);
-        const daysUntilShortfall = isShortfall && toDecimal(monthlyBurn).gt(0)
-            ? cashOnHand.div(toDecimal(monthlyBurn).div(30)).floor().toNumber()
-            : null;
-
-        const riskLevel = isShortfall ? 'high' : netCash30Days.lt(monthlyBurn) ? 'medium' : 'low';
-
         return {
             data: {
-                cashOnHand: cashOnHand.toNumber(),
-                safeToSpend: safeToSpend.toNumber(),
-                expectedInflows: expectedInflows.toDecimalPlaces(0).toNumber(),
-                projectedOutflows: projectedOutflows.toDecimalPlaces(0).toNumber(),
-                netCash30Days: netCash30Days.toDecimalPlaces(0).toNumber(),
-                isShortfall,
-                shortfallAmount: shortfallAmount.toDecimalPlaces(0).toNumber(),
-                daysUntilShortfall,
-                riskLevel,
-                overdueReceivables: overdueAmount,
-                recommendation: isShortfall
-                    ? `Cash shortfall predicted in ${daysUntilShortfall || '< 30'} days. Prioritise collecting ${overdueAmount > 0 ? `the overdue receivables` : 'outstanding invoices'} immediately.`
-                    : riskLevel === 'medium'
-                    ? 'Cash is tight. Chase overdue invoices before committing to new expenses.'
-                    : 'Cash position looks healthy for the next 30 days.'
+                forecastAvailable: false,
+                cashBalanceAvailable: false,
+                reason: 'A current bank balance or opening cash balance is not recorded, so a cash shortfall forecast cannot be calculated reliably.',
+                recommendation: 'Add a verified opening or current cash balance before using a 30-day cash forecast.'
             },
             meta: {
                 source: 'predict_cash_shortfall',
@@ -441,26 +400,58 @@ class AIToolRegistryService {
         };
     }
 
-    async getCashFlowTrend(organizationId) {
-        const [snapshot, payments, expenses] = await Promise.all([
-            aiReadModelService.getDashboardSnapshot(organizationId),
+    async getCashFlowTrend(organizationId, query = '') {
+        const [payments, expenses] = await Promise.all([
             aiReadModelService.getPaymentWorkspace(organizationId),
             aiReadModelService.getExpenseWorkspace(organizationId)
         ]);
-
-        const cashIn = payments?.data?.summary?.totalCollected || 0;
-        const cashOut = expenses?.data?.summary?.totalSpend || 0;
-        const netCashFlow = toDecimal(cashIn).minus(cashOut);
+        const collectedByMonth = new Map((payments?.data?.monthlyCollected || []).map((row) => [row.period, row.amount]));
+        const spentByMonth = new Map((expenses?.data?.monthlySpend || []).map((row) => [row.period, row.amount]));
+        let periods = [...new Set([...collectedByMonth.keys(), ...spentByMonth.keys()])].sort();
+        const normalizedQuery = String(query).toLowerCase();
+        let periodType = 'rolling_calendar_months';
+        let unavailableReason = null;
+        if (/this\s+month|monthly/.test(normalizedQuery)) {
+            periodType = 'current_calendar_month';
+            const currentMonth = new Date().toISOString().slice(0, 7);
+            periods = periods.filter((period) => period === currentMonth);
+        } else if (/last\s+month|previous\s+month/.test(normalizedQuery)) {
+            periodType = 'previous_calendar_month';
+            const previousMonth = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
+            periods = periods.filter((period) => period === previousMonth);
+        } else if (/this\s+quarter|quarter.to.date/.test(normalizedQuery)) {
+            periodType = 'current_quarter_to_date';
+            const now = new Date();
+            const quarterStartMonth = Math.floor(now.getUTCMonth() / 3) * 3 + 1;
+            const quarterStart = `${now.getUTCFullYear()}-${String(quarterStartMonth).padStart(2, '0')}`;
+            const currentMonth = now.toISOString().slice(0, 7);
+            periods = periods.filter((period) => period >= quarterStart && period <= currentMonth);
+        } else if (/last\s+quarter|previous\s+quarter|last\s+year|previous\s+year|\bbetween\b/.test(normalizedQuery)) {
+            unavailableReason = 'The requested historical cash-flow period is outside the monthly data currently available to this view.';
+            periods = [];
+        }
+        const monthly = periods.map((period) => {
+            const cashIn = toDecimal(collectedByMonth.get(period) || 0);
+            const cashOut = toDecimal(spentByMonth.get(period) || 0);
+            return { period, cashIn: cashIn.toNumber(), cashOut: cashOut.toNumber(), netCashFlow: cashIn.minus(cashOut).toNumber() };
+        });
+        const cashIn = monthly.reduce((sum, row) => sum.plus(row.cashIn), toDecimal(0));
+        const cashOut = monthly.reduce((sum, row) => sum.plus(row.cashOut), toDecimal(0));
+        const netCashFlow = cashIn.minus(cashOut);
         const trend = netCashFlow.gt(0) ? 'positive' : netCashFlow.lt(0) ? 'negative' : 'neutral';
 
         return {
             data: {
-                cashIn,
-                cashOut,
+                available: !unavailableReason,
+                unavailableReason,
+                period: { type: periodType, count: periods.length, months: periods },
+                monthly,
+                cashIn: cashIn.toNumber(),
+                cashOut: cashOut.toNumber(),
                 netCashFlow: netCashFlow.toNumber(),
                 trend,
-                cashOnHand: snapshot?.data?.safeToSpend?.cashOnHand || 0,
-                safeToSpend: snapshot?.data?.safeToSpend?.safeToSpend || 0
+                cashBalanceAvailable: false,
+                currency: payments?.data?.currency || expenses?.data?.currency || null
             },
             meta: {
                 source: 'get_cash_flow_trend',
@@ -472,23 +463,17 @@ class AIToolRegistryService {
     }
 
     async getProfitabilityAnalysis(organizationId) {
-        const [snapshot, expenses] = await Promise.all([
-            aiReadModelService.getDashboardSnapshot(organizationId),
-            aiReadModelService.getExpenseWorkspace(organizationId)
-        ]);
+        const snapshot = await aiReadModelService.getDashboardSnapshot(organizationId);
 
         const revenue = snapshot?.data?.stats?.total_revenue || 0;
         const totalExpenses = snapshot?.data?.stats?.total_expenses || 0;
-        const netProfit = toDecimal(revenue).minus(totalExpenses);
-        const profitMargin = toDecimal(revenue).gt(0) ? netProfit.div(revenue).mul(100) : toDecimal(0);
 
         return {
             data: {
-                revenue,
-                totalExpenses,
-                netProfit: netProfit.toDecimalPlaces(2).toNumber(),
-                profitMargin: profitMargin.toDecimalPlaces(1).toNumber(),
-                expenseRatio: toDecimal(revenue).gt(0) ? toDecimal(totalExpenses).div(revenue).mul(100).toDecimalPlaces(1).toNumber() : 0
+                profitAvailable: false,
+                paidInvoiceTotalAllTime: revenue,
+                recordedExpensesAllTime: totalExpenses,
+                reason: 'A complete accounting ledger is not available, so profit and margin cannot be derived reliably from invoice and expense records alone.'
             },
             meta: {
                 source: 'get_profitability_analysis',
@@ -536,10 +521,15 @@ class AIToolRegistryService {
         
         return {
             data: {
-                categories: workspace?.data?.topCategories || [],
+                categories: workspace?.data?.topCategoriesThisMonth || [],
+                allTimeCategories: workspace?.data?.topCategoriesAllTime || [],
+                quarterCategories: workspace?.data?.topCategoriesThisQuarter || [],
                 totalSpend: workspace?.data?.summary?.totalSpend || 0,
                 spendThisMonth: workspace?.data?.summary?.spendThisMonth || 0,
-                expenseCount: workspace?.data?.summary?.totalExpenses || 0
+                spendThisQuarter: workspace?.data?.summary?.spendThisQuarter || 0,
+                expenseCount: workspace?.data?.summary?.totalExpenses || 0,
+                expenseCountThisMonth: workspace?.data?.summary?.expenseCountThisMonth || 0,
+                expenseCountThisQuarter: workspace?.data?.summary?.expenseCountThisQuarter || 0
             },
             meta: {
                 source: 'get_expense_category_breakdown',
@@ -586,17 +576,18 @@ class AIToolRegistryService {
             aiReadModelService.getInvoiceWorkspace(organizationId)
         ]);
 
-        const revenue = snapshot?.data?.stats?.total_revenue || 0;
-        const totalExpenses = snapshot?.data?.stats?.total_expenses || 0;
-        const netProfit = toDecimal(revenue).minus(totalExpenses);
+        const paidInvoiceTotalAllTime = snapshot?.data?.stats?.total_revenue || 0;
+        const recordedExpensesAllTime = snapshot?.data?.stats?.total_expenses || 0;
         
         return {
             data: {
-                revenue,
-                totalExpenses,
-                netProfit: netProfit.toNumber(),
-                profitMargin: snapshot?.data?.stats?.profit_margin || 0,
-                cashPosition: snapshot?.data?.safeToSpend?.safeToSpend || 0,
+                profitAvailable: false,
+                paidInvoiceTotalAllTime,
+                recordedExpensesAllTime,
+                profitUnavailableReason: 'A complete accounting ledger is not available.',
+                cashPosition: snapshot?.data?.safeToSpend?.cashBalanceAvailable
+                    ? snapshot.data.safeToSpend.safeToSpend
+                    : null,
                 collectionRate: invoices?.data?.summary?.paidCount || 0,
                 pendingPayments: payments?.data?.summary?.pendingCount || 0,
                 overdueInvoices: invoices?.data?.summary?.overdueCount || 0,

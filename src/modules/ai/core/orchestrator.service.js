@@ -92,6 +92,11 @@ RESPONSE STYLE
 
 GROUNDING RULES (a verifier checks every answer)
 - Every number, name, date, and status MUST come from tool results. Never invent figures.
+- Keep the reporting period attached to every total. Never describe all-time totals as monthly, quarterly, or last-three-month figures.
+- When listing expense categories, include the amount for every listed category and state whether the figures are for the month, quarter, or all time.
+- Historical receipts minus expenses are not a bank balance. Do not claim cash on hand or safe-to-spend unless a verified balance is present in tool results.
+- Do not call cash collected minus recorded expenses "profit". Call it net recorded cash movement.
+- If a tool says profit analysis is unavailable, do not derive profit or margin by subtracting paid-invoice totals from recorded expenses.
 - If a fact is missing, say so — don't estimate.
 - Mutation tools return a preview that requires a separate user approval. Never say an action is complete until the approved action endpoint confirms success.
 - When get_knowledge_base returns evidence, cite its source title in the answer and do not state policy details absent from those excerpts.
@@ -183,6 +188,92 @@ Markdown allowed. Keep it tight.`;
         return null;
     }
 
+    _renderGroundedFinanceAnswer(query, toolCalls = [], toolResults = [], context = {}) {
+        const resultFor = (name) => {
+            const index = toolCalls.findIndex((call, i) => call.name === name && toolResults[i]?.ok);
+            return index >= 0 ? toolResults[index].data : null;
+        };
+        const formatAmount = (amount, currency = context.currency || '') =>
+            `${currency ? `${currency} ` : ''}${Number(amount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+        const formatMonth = (period) => /^\d{4}-\d{2}$/.test(String(period || ''))
+            ? new Date(`${period}-01T00:00:00Z`).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' })
+            : period;
+        const q = String(query || '').toLowerCase();
+
+        if (/cash\s*flow|cashflow/.test(q)) {
+            const data = resultFor('get_cash_flow_trend');
+            if (data) {
+                if (data.available === false) return data.unavailableReason || 'Cash flow data for that period is unavailable.';
+                const monthly = (data.monthly || []).map((row) =>
+                    `- ${formatMonth(row.period)}: in ${formatAmount(row.cashIn, data.currency)}, out ${formatAmount(row.cashOut, data.currency)}, net ${formatAmount(row.netCashFlow, data.currency)}`
+                );
+                return [
+                    `Recorded cash flow for ${(data.period?.months || []).map(formatMonth).join(', ') || 'the latest three calendar months'}:`,
+                    `- Cash in: ${formatAmount(data.cashIn, data.currency)}`,
+                    `- Cash out: ${formatAmount(data.cashOut, data.currency)}`,
+                    `- Net recorded cash movement: ${formatAmount(data.netCashFlow, data.currency)}`,
+                    ...monthly,
+                    '- A bank balance and safe-to-spend amount are unavailable because no verified cash balance is recorded.'
+                ].join('\n');
+            }
+        }
+
+        if (/expense|spend|spending|cost/.test(q)) {
+            if (/recent|latest|last\s+week|yesterday|today/.test(q)) return null;
+            const data = resultFor('get_expense_workspace');
+            if (data?.summary) {
+                const summary = data.summary;
+                const month = formatMonth(summary.currentMonth) || 'this month';
+                const thisMonth = (data.topCategoriesThisMonth || []).slice(0, 5);
+                const thisQuarter = (data.topCategoriesThisQuarter || []).slice(0, 5);
+                const allTime = (data.topCategoriesAllTime || data.topCategories || []).slice(0, 5);
+                const monthAsked = /this\s+month|monthly/.test(q);
+                const lines = [];
+                if (monthAsked) {
+                    lines.push(`Recorded spending for ${month}: ${formatAmount(summary.spendThisMonth, data.currency)} across ${summary.expenseCountThisMonth || 0} expenses.`);
+                    if (thisMonth.length) {
+                        lines.push(`Top categories for ${month}: ${thisMonth.map((item) => `${item.category}: ${formatAmount(item.amount, data.currency)}`).join('; ')}.`);
+                    } else {
+                        lines.push(`No expense categories have recorded spend for ${month}.`);
+                        if (allTime.length) lines.push(`Top categories all time: ${allTime.map((item) => `${item.category}: ${formatAmount(item.amount, data.currency)}`).join('; ')}.`);
+                    }
+                } else if (/this\s+quarter|quarter.to.date|\bq[1-4]\b/.test(q)) {
+                    lines.push(`Recorded spending for ${summary.currentQuarter}: ${formatAmount(summary.spendThisQuarter, data.currency)} across ${summary.expenseCountThisQuarter || 0} expenses.`);
+                    lines.push(thisQuarter.length
+                        ? `Top categories for ${summary.currentQuarter}: ${thisQuarter.map((item) => `${item.category}: ${formatAmount(item.amount, data.currency)}`).join('; ')}.`
+                        : `No expense categories have recorded spend for ${summary.currentQuarter}.`);
+                } else if (/last\s+month|previous\s+month|last\s+quarter|previous\s+quarter|last\s+(?:three|3)\s+months|\bfrom\b/.test(q)) {
+                    return null;
+                } else {
+                    lines.push(`Total recorded spend across all time: ${formatAmount(summary.totalSpendAllTime ?? summary.totalSpend, data.currency)}.`);
+                    lines.push(allTime.length
+                        ? `Top categories all time: ${allTime.map((item) => `${item.category}: ${formatAmount(item.amount, data.currency)}`).join('; ')}.`
+                        : 'No expenses are recorded.');
+                }
+                return lines.join('\n');
+            }
+        }
+
+        if (/overdue|past\s+due/.test(q)) {
+            if (/last\s+month|previous\s+month|this\s+month|last\s+quarter|previous\s+quarter|\bfrom\b/.test(q)) return null;
+            const data = resultFor('get_overdue_invoices') || resultFor('get_invoice_workspace');
+            if (data?.summary) {
+                const invoices = data.overdueInvoices || data.riskyInvoices || [];
+                const count = Number(data.summary.overdueCount || 0);
+                const amount = data.summary.overdueAmount || 0;
+                if (!count) return 'There are no overdue invoices in the current invoice records.';
+                const lines = [`${count} overdue invoices total ${formatAmount(amount, data.currency)}.`];
+                for (const invoice of invoices.slice(0, 10)) {
+                    lines.push(`- ${invoice.buyer?.name || 'Customer'} · ${invoice.invoiceNumber || invoice.id}: ${formatAmount(invoice.balanceDue, data.currency)} (${invoice.daysOverdue || 0} days overdue)`);
+                }
+                if (count > invoices.length) lines.push(`Showing ${invoices.length} of ${count} overdue invoices.`);
+                return lines.join('\n');
+            }
+        }
+
+        return null;
+    }
+
     async _enrichWorkspace(workspace, organizationId) {
         if (!workspace || !SUPPORTED_DOMAINS.includes(workspace.domain)) return workspace;
         try {
@@ -231,15 +322,16 @@ Markdown allowed. Keep it tight.`;
     async _runSkill(skillId, query, context, { traceId } = {}) {
         const orgId = context.organizationId;
         const userId = context.user?.id || 'anon';
+        const skillContext = { ...context, query };
 
-        const plan = await aiSkillRegistryService.planSkill(skillId, context);
+        const plan = await aiSkillRegistryService.planSkill(skillId, skillContext);
 
         const runners = {
             callTool: (toolName, args, ctx) => this._runTool(toolName, args, ctx || context, traceId),
             callLLM: (prompt, opts) => this._llmCall(prompt, opts)
         };
 
-        const skillResult = await aiSkillRegistryService.executeSkill(skillId, plan, context, runners);
+        const skillResult = await aiSkillRegistryService.executeSkill(skillId, plan, skillContext, runners);
 
         // Synthesise the assistant message that wraps the skill output.
         const finalText = await this._narrateSkill(query, skillResult, context);
@@ -374,7 +466,7 @@ Markdown allowed. Keep it tight.`;
                 parts: calls.map(c => ({ functionCall: { name: c.name, args: c.args } }))
             });
 
-            const settled = await Promise.all(calls.map(c => this._runTool(c.name, c.args, context, traceId)));
+            const settled = await Promise.all(calls.map(c => this._runTool(c.name, c.args, { ...context, query }, traceId)));
             calls.forEach((c, i) => { toolCalls.push(c); toolResults.push(settled[i]); });
 
             contents.push({
@@ -409,6 +501,7 @@ Markdown allowed. Keep it tight.`;
 
         let workspace = this._findFirstUiTool(toolCalls, toolResults);
         if (workspace) workspace = await this._enrichWorkspace(workspace, orgId);
+        finalText = this._renderGroundedFinanceAnswer(query, toolCalls, toolResults, context) || finalText;
 
         let actionPayload = null;
         for (let i = 0; i < toolCalls.length; i++) {
@@ -470,6 +563,14 @@ Markdown allowed. Keep it tight.`;
 
     async _classifyAndRoute(query, context) {
         const intent = await aiIntentRouterService.classify(query, context);
+        const q = String(query || '').toLowerCase();
+        const asksForCollectionsAction = /\b(chase|collection\s+sweep|run\s+collections?|follow[ -]?up|send|draft|remind|reminder|queue)\b/.test(q);
+
+        // An overdue lookup is a read question. Do not turn it into a drafting
+        // workflow unless the user actually asks to contact or pursue customers.
+        if (intent.suggestedSkill === 'collections_sweep' && !asksForCollectionsAction) {
+            return { route: 'tool_loop', intent: { ...intent, intent: 'data_question', suggestedSkill: null } };
+        }
 
         // High-confidence skill match — go deliberative.
         if (intent.intent === 'skill_invocation'

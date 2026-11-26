@@ -9,7 +9,48 @@ import {
     resolveInvoiceStatus
 } from '../../invoices/invoiceStatus.service.js';
 
+const PAGE_SIZE = 1000;
+
+function getMonthKey(date) {
+    return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function getRecentMonthKeys(count = 3, now = new Date()) {
+    return Array.from({ length: count }, (_, index) => {
+        const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (count - index - 1), 1));
+        return getMonthKey(date);
+    });
+}
+
+function getCategoryRows(totals, limit = 5) {
+    return Object.entries(totals)
+        .map(([category, amount]) => ({ category, amount: amount.toNumber() }))
+        .sort((a, b) => b.amount - a.amount)
+        .slice(0, limit);
+}
+
 class AIReadModelService {
+    async getAllOrganizationRows(table, organizationId, orderBy = null) {
+        if (!organizationId) throw new Error('Organization ID required');
+
+        const rows = [];
+        for (let from = 0; ; from += PAGE_SIZE) {
+            let query = supabase
+                .from(table)
+                .select('*')
+                .eq('organization_id', organizationId)
+                .range(from, from + PAGE_SIZE - 1);
+            if (orderBy) query = query.order(orderBy, { ascending: false, nullsFirst: false });
+            query = query.order('id', { ascending: true });
+
+            const { data, error } = await query;
+            if (error) throw error;
+            const page = data || [];
+            rows.push(...page);
+            if (page.length < PAGE_SIZE) return rows;
+        }
+    }
+
     async getOrganizationContext(organizationId) {
         const { data: config, error } = await supabase
             .from('organization_configs')
@@ -57,21 +98,27 @@ class AIReadModelService {
             totalExpenses: 0,
             currency
         };
-
-        const totalRevenue = toDecimal(stats.total_revenue || 0);
-        const totalExpenses = toDecimal(stats.total_expenses || 0);
-        const netProfit = totalRevenue.minus(totalExpenses);
-        const profitMargin = totalRevenue.gt(0) ? netProfit.div(totalRevenue).mul(100) : toDecimal(0);
+        // The available schema has no opening/current bank balance. Historical net
+        // payments less expenses are not a verified cash balance, so keep that
+        // calculation out of the AI's evidence payload.
+        const aiSafeToSpend = {
+            ...safeToSpend,
+            safeToSpend: null,
+            cashOnHand: null,
+            cashBalanceAvailable: false,
+            unavailableReason: 'No verified current or opening cash balance is recorded.'
+        };
 
         return {
             data: {
                 stats: {
                     ...stats,
                     total_clients: stats.total_customers || 0,
-                    net_profit: netProfit.toNumber(),
-                    profit_margin: profitMargin.toDecimalPlaces(2).toNumber()
+                    metric_scope: 'all_time',
+                    paid_invoice_total_all_time: stats.total_revenue || 0,
+                    recorded_expenses_all_time: stats.total_expenses || 0
                 },
-                safeToSpend,
+                safeToSpend: aiSafeToSpend,
                 currency
             },
             meta: {
@@ -172,20 +219,13 @@ class AIReadModelService {
     }
 
     async getInvoiceWorkspace(organizationId) {
-        // Fetch ALL invoices for accurate aggregates. Pagination only applies to the
-        // list of invoices we surface to the UI/AI, never to the summary counts/sums.
-        const [{ currency }, res] = await Promise.all([
+        // Fetch every organization invoice so the aggregates are never based on a page.
+        const [{ currency }, invoicesRaw] = await Promise.all([
             this.getOrganizationContext(organizationId),
-            supabase
-                .from('invoices')
-                .select('*')
-                .eq('organization_id', organizationId)
-                .order('createdAt', { ascending: false })
+            this.getAllOrganizationRows('invoices', organizationId, 'createdAt')
         ]);
 
-        if (res.error) throw res.error;
-
-        const invoices = (res.data || []).map((invoice) => {
+        const invoices = invoicesRaw.map((invoice) => {
             const resolved = attachResolvedInvoiceStatus(invoice);
             const { totalAmount, balanceDue } = getInvoiceAmounts(invoice);
             return {
@@ -269,18 +309,11 @@ class AIReadModelService {
     }
 
     async getOverdueReceivables(organizationId) {
-        const [{ currency }, res] = await Promise.all([
+        const [{ currency }, allInvoices] = await Promise.all([
             this.getOrganizationContext(organizationId),
-            supabase
-                .from('invoices')
-                .select('*')
-                .eq('organization_id', organizationId)
-                .order('dueDate', { ascending: true })
+            this.getAllOrganizationRows('invoices', organizationId, 'dueDate')
         ]);
-
-        if (res.error) throw res.error;
-
-        const overdueInvoices = (res.data || [])
+        const overdueInvoices = allInvoices
             .filter((invoice) => resolveInvoiceStatus(invoice) === 'overdue')
             .map((invoice) => {
                 const resolved = attachResolvedInvoiceStatus(invoice);
@@ -295,7 +328,8 @@ class AIReadModelService {
                     status: resolved.status,
                     daysOverdue: getDaysOverdue(invoice)
                 };
-            });
+            })
+            .sort((a, b) => b.daysOverdue - a.daysOverdue);
 
         const ageingTotals = { current: toDecimal(0), near: toDecimal(0), critical: toDecimal(0), totalOverdue: toDecimal(0) };
         for (const invoice of overdueInvoices) {
@@ -309,12 +343,13 @@ class AIReadModelService {
         return {
             data: {
                 ageing,
+                overdueInvoices,
                 riskyInvoices: overdueInvoices.slice(0, 5),
                 currency,
                 summary: {
                     overdueCount: overdueInvoices.length,
                     overdueAmount: ageing.totalOverdue,
-                    totalInvoices: (res.data || []).length
+                    totalInvoices: allInvoices.length
                 }
             },
             meta: {
@@ -364,36 +399,49 @@ class AIReadModelService {
     }
 
     async getPaymentWorkspace(organizationId) {
-        const [{ currency }, paymentsRes] = await Promise.all([
+        const [{ currency }, payments] = await Promise.all([
             this.getOrganizationContext(organizationId),
-            supabase
-                .from('payments')
-                .select('*')
-                .eq('organization_id', organizationId)
-                .order('date', { ascending: false })
+            this.getAllOrganizationRows('payments', organizationId, 'date')
         ]);
-
-        if (paymentsRes.error) throw paymentsRes.error;
-
-        const payments = paymentsRes.data || [];
-        const currentMonth = new Date().toISOString().slice(0, 7);
+        const now = new Date();
+        const currentMonth = getMonthKey(now);
+        const recentMonths = getRecentMonthKeys(3, now);
         const summary = {
             totalPayments: payments.length,
             completedCount: 0,
             pendingCount: 0,
             totalCollected: 0,
+            currentMonth,
+            currentQuarter: `Q${Math.floor(now.getUTCMonth() / 3) + 1} ${now.getUTCFullYear()}`,
             collectedThisMonth: 0
         };
 
         let totalCollected = toDecimal(0);
         let collectedThisMonth = toDecimal(0);
+        let collectedThisQuarter = toDecimal(0);
+        let paymentCountThisMonth = 0;
+        let paymentCountThisQuarter = 0;
+        const monthlyCollected = Object.fromEntries(recentMonths.map((month) => [month, toDecimal(0)]));
+        const monthlyPaymentCounts = Object.fromEntries(recentMonths.map((month) => [month, 0]));
         payments.forEach((payment) => {
             const amount = Number(payment.amount || 0);
             if ((payment.status || 'completed') === 'completed') {
                 summary.completedCount += 1;
                 totalCollected = totalCollected.plus(amount);
-                if (String(payment.date || '').slice(0, 7) === currentMonth) {
+                const month = String(payment.date || '').slice(0, 7);
+                if (month === currentMonth) {
                     collectedThisMonth = collectedThisMonth.plus(amount);
+                    paymentCountThisMonth += 1;
+                }
+                if (recentMonths.includes(month)) {
+                    monthlyCollected[month] = monthlyCollected[month].plus(amount);
+                    monthlyPaymentCounts[month] += 1;
+                }
+                const quarterStartMonth = Math.floor(now.getUTCMonth() / 3) * 3 + 1;
+                const quarterStart = `${now.getUTCFullYear()}-${String(quarterStartMonth).padStart(2, '0')}`;
+                if (month >= quarterStart && month <= currentMonth) {
+                    collectedThisQuarter = collectedThisQuarter.plus(amount);
+                    paymentCountThisQuarter += 1;
                 }
             } else {
                 summary.pendingCount += 1;
@@ -401,10 +449,14 @@ class AIReadModelService {
         });
         summary.totalCollected = totalCollected.toNumber();
         summary.collectedThisMonth = collectedThisMonth.toNumber();
+        summary.collectedThisQuarter = collectedThisQuarter.toNumber();
+        summary.paymentCountThisMonth = paymentCountThisMonth;
+        summary.paymentCountThisQuarter = paymentCountThisQuarter;
 
         return {
             data: {
                 summary,
+                monthlyCollected: recentMonths.map((period) => ({ period, amount: monthlyCollected[period].toNumber(), count: monthlyPaymentCounts[period] })),
                 recentPayments: payments.slice(0, 5),
                 pendingPayments: payments
                     .filter((payment) => (payment.status || 'completed') !== 'completed')
@@ -422,56 +474,82 @@ class AIReadModelService {
     }
 
     async getExpenseWorkspace(organizationId) {
-        const [{ currency }, expensesRes] = await Promise.all([
+        const [{ currency }, expenses] = await Promise.all([
             this.getOrganizationContext(organizationId),
-            supabase
-                .from('expenses')
-                .select('*')
-                .eq('organization_id', organizationId)
-                .order('date', { ascending: false })
-                .limit(50)
+            this.getAllOrganizationRows('expenses', organizationId, 'date')
         ]);
-
-        if (expensesRes.error) throw expensesRes.error;
-
-        const expenses = expensesRes.data || [];
-        const currentMonth = new Date().toISOString().slice(0, 7);
-        const categoryTotals = {};
+        const now = new Date();
+        const currentMonth = getMonthKey(now);
+        const recentMonths = getRecentMonthKeys(3, now);
+        const quarterStartMonth = Math.floor(now.getUTCMonth() / 3) * 3 + 1;
+        const quarterStart = `${now.getUTCFullYear()}-${String(quarterStartMonth).padStart(2, '0')}`;
+        const allTimeCategoryTotals = {};
+        const monthCategoryTotals = {};
+        const quarterCategoryTotals = {};
+        const recentMonthsCategoryTotals = {};
         let totalSpend = toDecimal(0);
         let spendThisMonth = toDecimal(0);
+        let spendThisQuarter = toDecimal(0);
+        let expenseCountThisMonth = 0;
+        let expenseCountThisQuarter = 0;
+        const monthlySpend = Object.fromEntries(recentMonths.map((month) => [month, toDecimal(0)]));
+        const monthlyExpenseCounts = Object.fromEntries(recentMonths.map((month) => [month, 0]));
         const summary = {
             totalExpenses: expenses.length,
             totalSpend: 0,
+            totalSpendAllTime: 0,
+            currentMonth,
+            currentQuarter: `Q${Math.floor(now.getUTCMonth() / 3) + 1} ${now.getUTCFullYear()}`,
             spendThisMonth: 0,
+            expenseCountThisMonth: 0,
             averageExpense: 0
         };
 
         expenses.forEach((expense) => {
-            const amount = Number(expense.amount || 0);
+            const amount = toDecimal(expense.amount || 0);
             const category = expense.category || 'Other';
             totalSpend = totalSpend.plus(amount);
-            if (String(expense.date || '').slice(0, 7) === currentMonth) {
+            const month = String(expense.date || '').slice(0, 7);
+            allTimeCategoryTotals[category] = (allTimeCategoryTotals[category] || toDecimal(0)).plus(amount);
+            if (month === currentMonth) {
                 spendThisMonth = spendThisMonth.plus(amount);
+                expenseCountThisMonth += 1;
+                monthCategoryTotals[category] = (monthCategoryTotals[category] || toDecimal(0)).plus(amount);
             }
-            categoryTotals[category] = (categoryTotals[category] || toDecimal(0)).plus(amount);
+            if (month >= quarterStart && month <= currentMonth) {
+                spendThisQuarter = spendThisQuarter.plus(amount);
+                expenseCountThisQuarter += 1;
+                quarterCategoryTotals[category] = (quarterCategoryTotals[category] || toDecimal(0)).plus(amount);
+            }
+            if (Object.hasOwn(monthlySpend, month)) {
+                monthlySpend[month] = monthlySpend[month].plus(amount);
+                monthlyExpenseCounts[month] += 1;
+                recentMonthsCategoryTotals[category] = (recentMonthsCategoryTotals[category] || toDecimal(0)).plus(amount);
+            }
         });
         summary.totalSpend = totalSpend.toNumber();
+        summary.totalSpendAllTime = summary.totalSpend;
         summary.spendThisMonth = spendThisMonth.toNumber();
+        summary.spendThisQuarter = spendThisQuarter.toNumber();
+        summary.expenseCountThisMonth = expenseCountThisMonth;
+        summary.expenseCountThisQuarter = expenseCountThisQuarter;
 
         summary.averageExpense = summary.totalExpenses > 0
             ? totalSpend.div(summary.totalExpenses).toDecimalPlaces(2).toNumber()
             : 0;
 
-        const topCategories = Object.entries(categoryTotals)
-            .map(([category, amount]) => ({ category, amount: amount.toNumber() }))
-            .sort((a, b) => Number(b.amount) - Number(a.amount))
-            .slice(0, 5);
+        const topCategories = getCategoryRows(allTimeCategoryTotals);
 
         return {
             data: {
                 summary,
                 recentExpenses: expenses.slice(0, 5),
                 topCategories,
+                topCategoriesThisMonth: getCategoryRows(monthCategoryTotals),
+                topCategoriesThisQuarter: getCategoryRows(quarterCategoryTotals),
+                topCategoriesRecentThreeMonths: getCategoryRows(recentMonthsCategoryTotals),
+                topCategoriesAllTime: getCategoryRows(allTimeCategoryTotals),
+                monthlySpend: recentMonths.map((period) => ({ period, amount: monthlySpend[period].toNumber(), count: monthlyExpenseCounts[period] })),
                 currency
             },
             meta: {

@@ -36,6 +36,21 @@ async function execute(plan, context = {}, runners = {}) {
     _setStep(updated, 'predict', predictRes);
 
     const prediction = predictRes.ok ? predictRes.data : null;
+    if (prediction?.forecastAvailable === false) {
+        for (const id of ['overdue', 'spend', 'recommend']) {
+            const idx = updated.findIndex(s => s.id === id);
+            updated[idx] = { ...updated[idx], status: 'skipped' };
+        }
+        return {
+            skillId: SKILL_ID,
+            status: 'completed',
+            steps: updated,
+            summary: prediction.reason,
+            recommendation: prediction.recommendation,
+            prediction,
+            requiresApproval: false
+        };
+    }
     const isHealthy = prediction && !prediction.isShortfall && prediction.riskLevel === 'low';
 
     if (!predictRes.ok) {

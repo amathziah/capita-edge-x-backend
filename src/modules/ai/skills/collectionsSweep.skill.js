@@ -117,8 +117,9 @@ async function execute(plan, context = {}, runners = {}) {
 function _extractInvoiceList(data) {
     if (!data) return [];
     if (Array.isArray(data?.overdue)) return data.overdue;
-    if (Array.isArray(data?.invoices)) return data.invoices;
     if (Array.isArray(data?.overdueInvoices)) return data.overdueInvoices;
+    if (Array.isArray(data?.riskyInvoices)) return data.riskyInvoices;
+    if (Array.isArray(data?.invoices)) return data.invoices;
     if (Array.isArray(data?.items)) return data.items;
     if (Array.isArray(data)) return data;
     return [];
@@ -145,7 +146,7 @@ async function _generateDrafts(invoices, patternByCustomer, callLLM, context) {
         return {
             invoiceNumber: inv.invoiceNumber || inv.invoice_number || inv.id,
             customerName,
-            amount: inv.total || inv.amount || 0,
+            amount: inv.balanceDue ?? inv.total ?? inv.amount ?? 0,
             dueDate: inv.dueDate || inv.due_date,
             daysOverdue: inv.daysOverdue || inv.days_overdue || _computeDaysOverdue(inv.dueDate || inv.due_date),
             reliability: pattern?.reliability || 'unknown'
@@ -175,12 +176,23 @@ Reply with ONLY a JSON array, one object per invoice, no markdown:
         const match = cleaned.match(/\[[\s\S]*\]/);
         const arr = JSON.parse(match ? match[0] : cleaned);
         if (!Array.isArray(arr)) return _fallbackDrafts(invoices, patternByCustomer);
-        return arr.map((d, i) => ({
-            ...targets[i],
-            ...d,
-            currency,
-            id: `draft_${i}`
-        }));
+        return targets.map((target, i) => {
+            const draft = arr[i] || {};
+            return {
+                ...target,
+                // Keep all financial identifiers and amounts from the database result;
+                // the model is only allowed to personalize message text.
+                invoiceNumber: target.invoiceNumber,
+                customerName: target.customerName,
+                amount: target.amount,
+                daysOverdue: target.daysOverdue,
+                reliability: target.reliability,
+                currency,
+                subject: String(draft.subject || `Reminder: invoice ${target.invoiceNumber}`).slice(0, 200),
+                message: String(draft.message || '').slice(0, 2000),
+                id: `draft_${i}`
+            };
+        });
     } catch {
         return _fallbackDrafts(invoices, patternByCustomer, currency);
     }
@@ -190,8 +202,8 @@ function _fallbackDrafts(invoices, patternByCustomer, currency = '') {
     return invoices.slice(0, 10).map((inv, i) => {
         const customerName = inv?.buyer?.name || inv?.customerName || 'there';
         const invoiceNumber = inv.invoiceNumber || inv.invoice_number || inv.id;
-        const amount = inv.total || inv.amount || 0;
-        const daysOverdue = inv.daysOverdue || _computeDaysOverdue(inv.dueDate);
+        const amount = inv.balanceDue ?? inv.total ?? inv.amount ?? 0;
+        const daysOverdue = inv.daysOverdue ?? _computeDaysOverdue(inv.dueDate);
         return {
             id: `draft_${i}`,
             invoiceNumber,
@@ -214,8 +226,9 @@ function _computeDaysOverdue(dueDate) {
 }
 
 function _summarise(invoices, drafts) {
-    const total = invoices.reduce((s, i) => s.plus(i.total || i.amount || 0), toDecimal(0));
-    return `${drafts.length} drafts ready across ${total.toDecimalPlaces(0).toNumber().toLocaleString()} in overdue receivables. Review each below — nothing sends until you approve.`;
+    const total = drafts.reduce((sum, draft) => sum.plus(draft.amount || 0), toDecimal(0));
+    const listed = drafts.length < invoices.length ? ` for the ${drafts.length} highest-priority invoices` : '';
+    return `${drafts.length} drafts ready${listed}, covering ${total.toDecimalPlaces(0).toNumber().toLocaleString()} in overdue balances. Review each below — nothing sends until you approve.`;
 }
 
 function _shortCircuit(plan, steps, summary) {

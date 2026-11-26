@@ -55,8 +55,8 @@ class AIStructuredTaskService {
         models,
         hasModelClient,
         canMakeRequest,
-        consumeToken,
         getModel,
+        generateContent,
         isRetryable,
         executeWithLock,
     } = {}) {
@@ -67,8 +67,8 @@ class AIStructuredTaskService {
         this.models = models || [];
         this.hasModelClient = hasModelClient || (() => false);
         this.canMakeRequest = canMakeRequest || (() => false);
-        this.consumeToken = consumeToken || (() => {});
         this.getModel = getModel || (() => null);
+        this.generateContent = generateContent || ((modelName, model, request) => model.generateContent(request));
         this.isRetryable = isRetryable || (() => false);
         this.executeWithLock = executeWithLock || (async (key, fn) => fn());
         this.collectExecutionEvidence = _collectExecutionEvidence;
@@ -227,9 +227,8 @@ class AIStructuredTaskService {
 
         for (const modelName of this.models) {
             try {
-                this.consumeToken();
                 const modelInstance = this.getModel(modelName, true);
-                const result = await modelInstance.generateContent(prompt);
+                const result = await this.generateContent(modelName, modelInstance, prompt);
                 const response = await result.response;
                 const parsed = this.parseJsonText(response.text());
                 const validation = validator ? validator(parsed) : { ok: true, issues: [] };
@@ -259,9 +258,9 @@ class AIStructuredTaskService {
         throw new Error('Cloud Busy: Unable to complete structured AI request safely.');
     }
 
-    async parseInvoiceText(text, userId = 'anon') {
-        return this.executeWithLock(`parse_${userId}_${text.slice(0, 20)}`, async () => {
-            const cacheKey = this.cacheKey('invoice', text);
+    async parseInvoiceText(text, scope = 'global') {
+        const cacheKey = this.cacheKey('invoice', text, scope);
+        return this.executeWithLock(cacheKey, async () => {
             const cached = this.cacheGet(cacheKey);
             if (cached) {
                 console.log('📡 Cache HIT for invoice parse');
@@ -274,13 +273,12 @@ class AIStructuredTaskService {
 
             for (const modelName of this.models) {
                 try {
-                    this.consumeToken();
                     const modelInstance = this.getModel(modelName, true);
                     const prompt = `Parse this text into a strict JSON invoice.
 Only include values directly present in the source text. Do not infer missing numeric values.
 Source text:
 ${text}`;
-                    const result = await modelInstance.generateContent(prompt);
+                    const result = await this.generateContent(modelName, modelInstance, prompt);
                     const response = await result.response;
                     const parsed = this.parseJsonText(response.text());
                     const validation = this.validateInvoiceExtractionPayload(parsed, text);
@@ -303,8 +301,8 @@ ${text}`;
         });
     }
 
-    async auditInvoice(invoiceData) {
-        const cacheKey = this.cacheKey('audit', JSON.stringify(invoiceData));
+    async auditInvoice(invoiceData, scope = 'global') {
+        const cacheKey = this.cacheKey('audit', JSON.stringify(invoiceData), scope);
         const prompt = `You are a strict financial auditor. Audit this invoice for errors (GST/Tax errors, pricing logic, missing information, risk of rejection).
         Invoice: ${JSON.stringify(invoiceData)}
         Return a strict JSON object: { "riskScore": number (0-100), "suggestions": string[] }.
@@ -323,8 +321,8 @@ ${text}`;
         });
     }
 
-    async generateCollectionDraft(invoice, forceAggressive = false) {
-        const cacheKey = this.cacheKey('draft', `${invoice.invoiceNumber}_${forceAggressive}`);
+    async generateCollectionDraft(invoice, forceAggressive = false, scope = 'global') {
+        const cacheKey = this.cacheKey('draft', `${JSON.stringify(invoice)}_${forceAggressive}`, scope);
         const prompt = `Generate a collection email draft as strict JSON only.
 Invoice context: ${JSON.stringify(invoice)}
 Tone: ${forceAggressive ? 'firm' : 'professional'}.
@@ -345,8 +343,8 @@ Return: { "subject": string, "body": string, "discountOffered": boolean }`;
         });
     }
 
-    async generateSettlementOffer(invoice) {
-        const cacheKey = this.cacheKey('draft', `settle_${invoice.invoiceNumber}`);
+    async generateSettlementOffer(invoice, scope = 'global') {
+        const cacheKey = this.cacheKey('draft', `settle_${JSON.stringify(invoice)}`, scope);
         const prompt = `Generate a settlement negotiation email as strict JSON only.
 Invoice context: ${JSON.stringify(invoice)}
 Use only invoice facts supplied here. Do not invent new amounts or deadlines.
@@ -366,7 +364,7 @@ Return: { "subject": string, "body": string, "discountOffered": boolean }`;
         });
     }
 
-    async parseCommand(text) {
+    async parseCommand(text, scope = 'global') {
         return this.safeJsonModelCall({
             providerSuffix: 'cmd',
             prompt: `Parse this command into strict JSON only.

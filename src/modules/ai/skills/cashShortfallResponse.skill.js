@@ -1,3 +1,5 @@
+import { toDecimal } from '../../../core/lib/financialMath.js';
+
 /**
  * Cash Shortfall Response Skill
  *
@@ -127,10 +129,17 @@ function _setStep(steps, id, result) {
 function _fallbackRecommendation(prediction, overdue, categories, context) {
     const currency = context.currency || '';
     const lines = ['**Closing sequence**'];
-    if (overdue.length) lines.push(`- Chase top ${overdue.length} overdue invoices (≈ ${currency} ${Math.round(overdue.reduce((s, i) => s + (i.total || i.amount || 0), 0)).toLocaleString()}). High confidence.`);
-    if (categories.length) lines.push(`- Defer or trim top spend category: ${categories[0]?.category || 'unknown'} (${currency} ${Math.round(categories[0]?.amount || 0).toLocaleString()}). Medium confidence.`);
+    if (overdue.length) {
+        const amount = overdue.reduce((s, i) => s.plus(i.total || i.amount || 0), toDecimal(0));
+        lines.push(`- Chase top ${overdue.length} overdue invoices (≈ ${currency} ${amount.toDecimalPlaces(0).toNumber().toLocaleString()}). High confidence.`);
+    }
+    if (categories.length) {
+        const amount = toDecimal(categories[0]?.amount || 0).toDecimalPlaces(0).toNumber();
+        lines.push(`- Defer or trim top spend category: ${categories[0]?.category || 'unknown'} (${currency} ${amount.toLocaleString()}). Medium confidence.`);
+    }
     lines.push(`- Review pending invoices for early-payment discount offers. Medium confidence.`);
-    lines.push(prediction.isShortfall ? `Gap: ${currency} ${prediction.shortfallAmount}. Closeable if collections move.` : `Headroom limited but stable.`);
+    const gap = toDecimal(prediction.shortfallAmount || 0).toDecimalPlaces(0).toNumber();
+    lines.push(prediction.isShortfall ? `Gap: ${currency} ${gap}. Closeable if collections move.` : `Headroom limited but stable.`);
     return lines.join('\n');
 }
 

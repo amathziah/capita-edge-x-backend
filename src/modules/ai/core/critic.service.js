@@ -58,7 +58,6 @@ class AICriticService {
         }
 
         const evidence = this._summariseToolResults(toolCalls, toolResults);
-        if (evidence.length === 0) return { ok: true, skipped: true, reason: 'no_successful_tools' };
 
         const prompt = `You verify whether an assistant answer is grounded in tool results.
 
@@ -69,7 +68,7 @@ Assistant answered:
 ${finalText}
 """
 
-Tool results available:
+Successful tool results available (empty means no data was verified):
 ${JSON.stringify(evidence, null, 2)}
 
 Check ONLY for:
@@ -90,7 +89,7 @@ ok=false only if you find a concrete unsupported number/name/date.`;
             const model = this.runtime.getModel(CRITIC_MODEL, true);
             if (!model) return { ok: true, skipped: true, reason: 'model_unavailable' };
 
-            const res = await model.generateContent({
+            const res = await this.runtime.generateContent(CRITIC_MODEL, model, {
                 contents: [{ role: 'user', parts: [{ text: prompt }] }]
             });
             const text = res?.response?.candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '';
@@ -102,6 +101,7 @@ ok=false only if you find a concrete unsupported number/name/date.`;
                 ok: parsed.ok !== false,
                 hallucinations: Array.isArray(parsed.hallucinations) ? parsed.hallucinations.slice(0, 5) : [],
                 confidence: Number.isFinite(parsed.confidence) ? parsed.confidence : 0.5,
+                usage: res?.response?.usageMetadata || null,
                 skipped: false
             };
         } catch {

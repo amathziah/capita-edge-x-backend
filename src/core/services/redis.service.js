@@ -102,6 +102,29 @@ class RedisService {
         }
     }
 
+    // Strict variant for enforcement paths: null means Redis was unavailable,
+    // while a numeric result (including zero) is an actual counter value.
+    async incrementWithTTLStrict(key, ttlSeconds = 60) {
+        if (!this.isReady()) return null;
+        try {
+            const val = await this.client.incr(key);
+            if (val === 1) await this.client.expire(key, ttlSeconds);
+            return Number(val);
+        } catch {
+            return null;
+        }
+    }
+
+    async decrementStrict(key) {
+        if (!this.isReady()) return false;
+        try {
+            await this.client.decr(key);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
     async getTTL(key) {
         if (!this.isReady()) return -2;
         try {

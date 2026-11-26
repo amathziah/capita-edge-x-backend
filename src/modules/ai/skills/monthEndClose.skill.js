@@ -1,3 +1,5 @@
+import { toDecimal } from '../../../core/lib/financialMath.js';
+
 /**
  * Month-End Close Skill
  *
@@ -123,7 +125,7 @@ function _compactCompliance(d) {
 
 function _fallbackNarrative(c, context) {
     const currency = context.currency || '';
-    const fmt = (n) => `${currency} ${Math.round(Number(n) || 0).toLocaleString()}`;
+    const fmt = (n) => `${currency} ${toDecimal(n || 0).toDecimalPlaces(0).toNumber().toLocaleString()}`;
     const lines = [];
     lines.push(`**Month-end snapshot**`);
     if (c.dashboard) lines.push(`- Revenue ${fmt(c.dashboard.revenue)}, expenses ${fmt(c.dashboard.expenses)}, net ${fmt(c.dashboard.netProfit)}.`);

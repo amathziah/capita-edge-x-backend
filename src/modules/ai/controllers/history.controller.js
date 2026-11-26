@@ -25,6 +25,7 @@ export const getConversationMessages = async (req, res) => {
         .select('id, role, content, data, created_at')
         .eq('conversation_id', id)
         .eq('organization_id', req.user.organizationId)
+        .eq('user_id', req.user.id)
         .order('created_at', { ascending: true });
 
     if (error) {

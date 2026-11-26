@@ -1,42 +1,124 @@
 import { supabase } from '../../../core/database/supabase.js';
-import { PLAN_TIERS } from '../../../core/config/tierConfig.js';
+import redisService from '../../../core/services/redis.service.js';
+import { getTierConfig } from '../../../core/config/tierConfig.js';
+
+const periodForNow = () => {
+    const now = new Date();
+    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+    return {
+        start: start.toISOString().slice(0, 10),
+        ttlSeconds: Math.max(60, Math.ceil((next.getTime() - now.getTime()) / 1000))
+    };
+};
 
 class AIBudgetService {
-    constructor({ tierModels = {}, fallbackModels = [] } = {}) {
-        this.tierModels = tierModels;
-        this.fallbackModels = fallbackModels;
-    }
-
     normalizeTierKey(key) {
-        if (!key || key === 'free') return 'starter';
-        return key;
+        if (key === 'pro') return 'solo_pro';
+        return !key || key === 'free' ? 'starter' : key;
     }
 
-    async countMonthlyUsageRecords(orgId, firstOfMonthIso) {
-        const timestampColumns = ['createdAt', 'created_at'];
+    async getOrganizationTier(orgId) {
+        const { data, error } = await supabase
+            .from('organizations')
+            .select('plan_tier')
+            .eq('id', orgId)
+            .maybeSingle();
+        if (error) throw error;
+        return this.normalizeTierKey(data?.plan_tier);
+    }
 
-        for (const column of timestampColumns) {
-            const { count, error } = await supabase
-                .from('ai_requests')
-                .select('id', { count: 'exact', head: true })
-                .eq('organization_id', orgId)
-                .gte(column, firstOfMonthIso);
-
-            if (!error) {
-                return { count: count || 0, column };
-            }
-        }
-
-        return { count: 0, column: null, error: new Error('Unable to resolve ai_requests timestamp column') };
+    async _getDatabaseUsage(orgId, periodStart) {
+        const { data, error } = await supabase.rpc('get_ai_quota_usage', {
+            p_organization_id: orgId,
+            p_period_start: periodStart
+        });
+        if (error) throw error;
+        return Number(data || 0);
     }
 
     async checkPlanBudget(orgId) {
-        const models = this.tierModels['starter'] || this.fallbackModels;
-        return { allowed: true, limit: Infinity, used: 0, tier: 'starter', models };
+        const tier = await this.getOrganizationTier(orgId);
+        const limit = getTierConfig(tier).ai.queriesPerMonth;
+        const { start } = periodForNow();
+        const used = limit === Infinity ? 0 : await this._getDatabaseUsage(orgId, start);
+        // Requests reserve their slot before entering the orchestrator.
+        return { allowed: limit === Infinity || used <= limit, limit, used, tier };
+    }
+
+    async reserveQuery(orgId) {
+        const tier = await this.getOrganizationTier(orgId);
+        const limit = getTierConfig(tier).ai.queriesPerMonth;
+        const period = periodForNow();
+        if (limit === Infinity) return { allowed: true, limit, used: 0, tier, source: 'unlimited_plan' };
+
+        const key = `ai:quota:month:${orgId}:${period.start}`;
+        if ((await redisService.get(key)) === null) {
+            const persisted = await this._getDatabaseUsage(orgId, period.start);
+            await redisService.setNx(key, String(persisted), period.ttlSeconds);
+        }
+        const redisCount = await redisService.incrementWithTTLStrict(key, period.ttlSeconds);
+        if (redisCount !== null) {
+            if (redisCount > limit) {
+                await redisService.decrementStrict(key);
+                return { allowed: false, limit, used: limit, tier, source: 'redis' };
+            }
+            const { data, error } = await supabase.rpc('reserve_ai_quota', {
+                p_organization_id: orgId,
+                p_period_start: period.start,
+                p_limit: limit
+            });
+            if (error || !data) {
+                await redisService.decrementStrict(key);
+                throw new Error('AI quota persistence is unavailable; request was not started.');
+            }
+            const reservation = Array.isArray(data) ? data[0] : data;
+            if (!reservation.allowed) {
+                await redisService.decrementStrict(key);
+                return { allowed: false, limit, used: Number(reservation.used), tier, source: 'postgres' };
+            }
+            return { allowed: true, limit, used: redisCount, tier, source: 'redis' };
+        }
+
+        const { data, error } = await supabase.rpc('reserve_ai_quota', {
+            p_organization_id: orgId,
+            p_period_start: period.start,
+            p_limit: limit
+        });
+        if (error || !data) {
+            throw new Error('AI quota service is unavailable; request was not started.');
+        }
+        const reservation = Array.isArray(data) ? data[0] : data;
+        return {
+            allowed: Boolean(reservation.allowed),
+            limit: Number(reservation.quota_limit),
+            used: Number(reservation.used),
+            tier,
+            source: 'postgres'
+        };
     }
 
     async getBudgetStatus(userId, orgId) {
-        return { userUsed: 0, userMax: Infinity, userRemaining: Infinity, tier: 'starter', isExhausted: false };
+        const tier = await this.getOrganizationTier(orgId);
+        const limit = getTierConfig(tier).ai.queriesPerMonth;
+        if (limit === Infinity) {
+            return { userUsed: 0, userMax: Infinity, userRemaining: Infinity, tier, isExhausted: false };
+        }
+        const { start } = periodForNow();
+        let used = null;
+        const redisValue = await redisService.get(`ai:quota:month:${orgId}:${start}`);
+        if (redisValue !== null && redisValue !== undefined) {
+            const parsed = Number(redisValue);
+            if (Number.isFinite(parsed)) used = parsed;
+        }
+        if (used === null) used = await this._getDatabaseUsage(orgId, start);
+        return {
+            userUsed: used,
+            userMax: limit,
+            userRemaining: Math.max(0, limit - used),
+            tier,
+            isExhausted: used >= limit
+        };
     }
 }
 

@@ -2,6 +2,7 @@ import { supabase } from '../../../core/database/supabase.js';
 import aiService from '../core/ai.service.js';
 import aiTraceService from '../infra/trace.service.js';
 import aiActionExecutorService from '../actions/executor.service.js';
+import aiSemanticSearchService from '../search/semantic.service.js';
 import emailService from '../../../core/services/email.service.js';
 import { APIError } from '../../../core/middleware/errorHandler.js';
 import {
@@ -33,7 +34,8 @@ export const negotiateSettlement = async (req, res) => {
 
     if (error || !invoice) throw new APIError('Invoice not found', 404);
 
-    const offer = await aiService.generateSettlementOffer(invoice);
+    const cacheScope = `${req.user.organizationId}:${req.user.id}`;
+    const offer = await aiService.generateSettlementOffer(invoice, undefined, cacheScope);
     const { tokens, cost } = calculateAICost(offer?.usage, 'gemini-2.5-flash');
 
     await supabase.from('ai_requests').insert([{
@@ -63,7 +65,7 @@ export const processCommand = async (req, res) => {
 
     if (!command) throw new APIError('Command text required', 400);
 
-    const action = await aiService.parseCommand(command);
+    const action = await aiService.parseCommand(command, `${req.user.organizationId}:${req.user.id}`);
     const { tokens, cost } = calculateAICost(action.usage, 'gemini-2.5-flash');
 
     await supabase.from('ai_requests').insert([{
@@ -102,7 +104,7 @@ export const generateCollectionDraft = async (req, res) => {
 
     if (error || !invoice) throw new APIError('Invoice not found', 404);
 
-    const draft = await aiService.generateCollectionDraft(invoice, 'INR', forceAggressive);
+    const draft = await aiService.generateCollectionDraft(invoice, 'INR', forceAggressive, `${req.user.organizationId}:${req.user.id}`);
     const { tokens, cost } = calculateAICost(draft.usage, 'gemini-2.5-flash');
 
     await supabase.from('ai_requests').insert([{
@@ -119,6 +121,9 @@ export const generateCollectionDraft = async (req, res) => {
 
 export const sendCollectionReminder = async (req, res) => {
     const { invoiceId, subject, body } = req.body;
+    if (req.body?.approved !== true) {
+        throw new APIError('Explicit user approval is required before sending a collection reminder', 400);
+    }
 
     const [
         { data: invoice, error: invError },
@@ -170,15 +175,32 @@ export const getTraceById = async (req, res) => {
     res.json(records);
 };
 
+export const reindexKnowledge = async (req, res) => {
+    const entryId = req.body?.entryId || null;
+    const result = await aiSemanticSearchService.reindexOrganization(
+        req.user.organizationId,
+        { entryId }
+    );
+    res.json(result);
+};
+
 export const executeAction = async (req, res) => {
     const action = req.body?.action;
     if (!action?.type) throw new APIError('Action type is required', 400);
+    if (['create_customer', 'create_invoice_draft', 'send_reminder'].includes(action.type)
+        && req.body?.approved !== true) {
+        throw new APIError('Explicit user approval is required before executing this action', 400);
+    }
 
     const traceId = action?.data?.traceHint || null;
     const result = await aiActionExecutorService.execute(action, {
         organizationId: req.user.organizationId,
-        user: req.user
+        user: req.user,
+        approvalConfirmed: req.body?.approved === true
     });
+    if (result?.status === 'error' || result?.status === 'action_required') {
+        throw new APIError(result.message || 'The approved action could not be completed.', 400);
+    }
 
     if (traceId) {
         await aiTraceService.log({

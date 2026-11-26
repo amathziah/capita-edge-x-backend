@@ -9,6 +9,7 @@
  */
 
 import { supabase } from '../../../core/database/supabase.js';
+import crypto from 'crypto';
 
 class AICachingService {
     constructor() {
@@ -28,9 +29,20 @@ class AICachingService {
     /**
      * Get cache key for a query
      */
-    getCacheKey(type, organizationId, identifier) {
+    getCacheKey(type, organizationId, identifier, context = {}) {
         const normalizedId = String(identifier || '').toLowerCase().trim();
-        return `${type}:${organizationId}:${this.hashString(normalizedId)}`;
+        // Chat answers may include private conversation history and user-specific
+        // context. Include it in the key so same-org users cannot share answers.
+        const contextKey = type === 'chat'
+            ? crypto.createHash('sha256').update(JSON.stringify({
+                userId: context.userId || null,
+                conversationId: context.conversationId || null,
+                persona: context.persona || null,
+                history: context.history || []
+            })).digest('hex')
+            : '';
+        const queryKey = crypto.createHash('sha256').update(normalizedId).digest('hex');
+        return `${type}:${organizationId}:${contextKey}:${queryKey}`;
     }
 
     /**
@@ -106,8 +118,8 @@ class AICachingService {
     /**
      * Get cached response
      */
-    async get(type, organizationId, query) {
-        const key = this.getCacheKey(type, organizationId, query);
+    async get(type, organizationId, query, context = {}) {
+        const key = this.getCacheKey(type, organizationId, query, context);
         
         // Check memory first
         const memoryResult = this.getFromMemory(key);
@@ -152,7 +164,7 @@ class AICachingService {
      * Set cache
      */
     async set(type, organizationId, query, data, options = {}) {
-        const key = this.getCacheKey(type, organizationId, query);
+        const key = this.getCacheKey(type, organizationId, query, options.context || {});
         
         // Always cache in memory
         this.setMemoryCache(key, data, type);

@@ -3,10 +3,44 @@ import aiService from '../core/ai.service.js';
 import { LIMITS } from '../../../core/config/constants.js';
 import { mapConfigToFrontend } from '../../../core/utils/configUtils.js';
 import { AI_PRICING, EXCHANGE_RATE } from '../../../core/config/tierConfig.js';
+import { toDecimal } from '../../../core/lib/financialMath.js';
+import { APIError } from '../../../core/middleware/errorHandler.js';
 
-export const insightsCache = new Map();
-export const CACHE_TTL = LIMITS.AI_CACHE_TTL_MS;
+export const CACHE_TTL = Math.min(LIMITS.AI_CACHE_TTL_MS, 30 * 60 * 1000);
 export const AI_ACCESS_EXHAUSTED_MESSAGE = 'AI access is temporarily unavailable for this workspace right now. Upgrade or wait for the next usage cycle to continue.';
+
+class InsightsLRUCache extends Map {
+    constructor(maxSize = 200) {
+        super();
+        this.maxSize = maxSize;
+    }
+
+    has(key) {
+        return this.get(key) !== null;
+    }
+
+    get(key) {
+        const entry = super.get(key);
+        if (!entry) return null;
+        if (Date.now() - entry.timestamp >= CACHE_TTL) {
+            super.delete(key);
+            return null;
+        }
+        super.delete(key);
+        super.set(key, entry);
+        return entry;
+    }
+
+    set(key, value) {
+        super.delete(key);
+        while (this.size >= this.maxSize) {
+            super.delete(this.keys().next().value);
+        }
+        return super.set(key, value);
+    }
+}
+
+export const insightsCache = new InsightsLRUCache(200);
 
 export const calculateAICost = (usage, model = 'gemini-2.5-flash') => {
     if (!usage) return { tokens: 0, cost: 0 };
@@ -14,12 +48,13 @@ export const calculateAICost = (usage, model = 'gemini-2.5-flash') => {
     const pricing = AI_PRICING[model] || AI_PRICING['gemini-2.5-flash'] || AI_PRICING['gemini-2.0-flash'];
     const { promptTokenCount = 0, candidatesTokenCount = 0, totalTokenCount = 0 } = usage;
 
-    const usdCost = (promptTokenCount * pricing.inputPer1M / 1000000) +
-                    (candidatesTokenCount * pricing.outputPer1M / 1000000);
+    const usdCost = toDecimal(promptTokenCount).mul(pricing.inputPer1M).plus(
+        toDecimal(candidatesTokenCount).mul(pricing.outputPer1M)
+    ).div(1000000);
 
     return {
         tokens: totalTokenCount,
-        cost: usdCost * EXCHANGE_RATE.USD_TO_INR
+        cost: usdCost.mul(EXCHANGE_RATE.USD_TO_INR).toDecimalPlaces(5).toNumber()
     };
 };
 
@@ -48,12 +83,17 @@ export const getAIUsageData = async (organizationId) => {
 };
 
 export const checkAICreditLimit = async (req) => {
-    const budget = await aiService.getBudgetStatus(req.user.id, req.user.organizationId);
+    let budget;
+    try {
+        budget = await aiService.reserveQuery(req.user.organizationId);
+    } catch (error) {
+        throw new APIError(error.message || 'AI quota service is unavailable.', 503);
+    }
 
     return {
-        allowed: !budget.isExhausted,
-        limit: budget.userMax,
-        usage: budget.userUsed
+        allowed: budget.allowed,
+        limit: budget.limit,
+        usage: budget.used
     };
 };
 

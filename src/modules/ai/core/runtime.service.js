@@ -1,10 +1,11 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import circuitBreakerService from '../../../core/services/circuitBreaker.service.js';
+import { MODEL_FALLBACK_CHAIN } from '../infra/modelRouter.service.js';
 
 class AIRuntimeService {
     constructor({ apiKey } = {}) {
         this.apiKey = apiKey;
         this.pendingRequests = new Map();
-        this.circuitStatus = { open: false, until: 0 };
         this.rateBucket = {
             tokens: 60,
             maxTokens: 60,
@@ -17,7 +18,7 @@ class AIRuntimeService {
             this.genAI = null;
         } else {
             this.genAI = new GoogleGenerativeAI(apiKey);
-            console.log('📡 AI Service Activated — Tier-aware routing enabled');
+            console.log('📡 AI Service Activated — model fallback routing enabled');
         }
     }
 
@@ -94,17 +95,19 @@ class AIRuntimeService {
     }
 
     isCircuitOpen() {
-        if (!this.circuitStatus.open) return false;
-        if (Date.now() > this.circuitStatus.until) {
-            this.circuitStatus.open = false;
-            return false;
-        }
-        return true;
+        return MODEL_FALLBACK_CHAIN.every(model => circuitBreakerService.isOpen(`gemini:${model}`));
     }
 
-    openCircuit() {
-        const cooldown = 60000;
-        this.circuitStatus = { open: true, until: Date.now() + cooldown };
+    async generateContent(modelName, model, request) {
+        if (!this.canMakeRequest()) {
+            const error = new Error('AI model rate limit is full; retry after the next token refill.');
+            error.status = 429;
+            throw error;
+        }
+        this.consumeToken();
+        return circuitBreakerService.fire(`gemini:${modelName}`, {
+            fn: () => model.generateContent(request)
+        });
     }
 
     async executeWithLock(key, fn) {
@@ -131,6 +134,7 @@ class AIRuntimeService {
         const status = error.status || error.statusCode || 0;
 
         const isTransient = (
+            error.code === 'EOPENBREAKER' ||
             status === 429 || status === 503 ||
             msg.includes('429') || msg.includes('quota') ||
             msg.includes('overloaded') || msg.includes('rate limit') ||

@@ -1,3 +1,5 @@
+import { toDecimal } from '../../../core/lib/financialMath.js';
+
 /**
  * Collections Sweep Skill
  *
@@ -212,8 +214,8 @@ function _computeDaysOverdue(dueDate) {
 }
 
 function _summarise(invoices, drafts) {
-    const total = invoices.reduce((s, i) => s + (Number(i.total) || Number(i.amount) || 0), 0);
-    return `${drafts.length} drafts ready across ${Math.round(total).toLocaleString()} in overdue receivables. Review each below — nothing sends until you approve.`;
+    const total = invoices.reduce((s, i) => s.plus(i.total || i.amount || 0), toDecimal(0));
+    return `${drafts.length} drafts ready across ${total.toDecimalPlaces(0).toNumber().toLocaleString()} in overdue receivables. Review each below — nothing sends until you approve.`;
 }
 
 function _shortCircuit(plan, steps, summary) {

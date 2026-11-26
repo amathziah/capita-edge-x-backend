@@ -18,6 +18,7 @@ export {
     getBudget,
     getTraces,
     getTraceById,
+    reindexKnowledge,
     executeAction
 } from './ops.controller.js';
 

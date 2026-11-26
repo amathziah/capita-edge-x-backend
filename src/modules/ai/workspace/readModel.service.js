@@ -1,4 +1,5 @@
  import { supabase } from '../../../core/database/supabase.js';
+import { toDecimal } from '../../../core/lib/financialMath.js';
 import analyticsService from '../../analytics/analytics.service.js';
 import { mapConfigToFrontend } from '../../../core/utils/configUtils.js';
 import {
@@ -57,18 +58,18 @@ class AIReadModelService {
             currency
         };
 
-        const totalRevenue = stats.total_revenue || 0;
-        const totalExpenses = stats.total_expenses || 0;
-        const netProfit = totalRevenue - totalExpenses;
-        const profitMargin = totalRevenue > 0 ? (netProfit / totalRevenue) * 100 : 0;
+        const totalRevenue = toDecimal(stats.total_revenue || 0);
+        const totalExpenses = toDecimal(stats.total_expenses || 0);
+        const netProfit = totalRevenue.minus(totalExpenses);
+        const profitMargin = totalRevenue.gt(0) ? netProfit.div(totalRevenue).mul(100) : toDecimal(0);
 
         return {
             data: {
                 stats: {
                     ...stats,
                     total_clients: stats.total_customers || 0,
-                    net_profit: netProfit,
-                    profit_margin: Number(profitMargin.toFixed(2))
+                    net_profit: netProfit.toNumber(),
+                    profit_margin: profitMargin.toDecimalPlaces(2).toNumber()
                 },
                 safeToSpend,
                 currency
@@ -212,22 +213,27 @@ class AIReadModelService {
             overdueAmount: 0
         };
 
+        const totals = { billed: toDecimal(0), paid: toDecimal(0), outstanding: toDecimal(0), overdue: toDecimal(0) };
         invoices.forEach((invoice) => {
-            summary.totalBilled += invoice.total;
+            totals.billed = totals.billed.plus(invoice.total);
             if (invoice.status === 'draft') summary.draftCount += 1;
             if (invoice.status === 'sent' || invoice.status === 'partially_paid') summary.sentCount += 1;
             if (invoice.status === 'paid') {
                 summary.paidCount += 1;
-                summary.totalPaidAmount += invoice.total;
+                totals.paid = totals.paid.plus(invoice.total);
             }
             if (invoice.status === 'overdue') {
                 summary.overdueCount += 1;
-                summary.overdueAmount += invoice.balanceDue;
+                totals.overdue = totals.overdue.plus(invoice.balanceDue);
             }
             if (['sent', 'partially_paid', 'overdue'].includes(invoice.status)) {
-                summary.totalOutstanding += invoice.balanceDue;
+                totals.outstanding = totals.outstanding.plus(invoice.balanceDue);
             }
         });
+        summary.totalBilled = totals.billed.toNumber();
+        summary.totalPaidAmount = totals.paid.toNumber();
+        summary.totalOutstanding = totals.outstanding.toNumber();
+        summary.overdueAmount = totals.overdue.toNumber();
 
         return {
             data: {
@@ -253,11 +259,11 @@ class AIReadModelService {
         invoices.forEach((inv) => {
             if (inv.balanceDue > 0 && inv.buyer?.name) {
                 const name = inv.buyer.name;
-                debtors[name] = (debtors[name] || 0) + inv.balanceDue;
+                debtors[name] = (debtors[name] || toDecimal(0)).plus(inv.balanceDue);
             }
         });
         return Object.entries(debtors)
-            .map(([name, balanceDue]) => ({ name, balanceDue }))
+            .map(([name, balanceDue]) => ({ name, balanceDue: balanceDue.toNumber() }))
             .sort((a, b) => b.balanceDue - a.balanceDue)
             .slice(0, 5);
     }
@@ -291,13 +297,14 @@ class AIReadModelService {
                 };
             });
 
-        const ageing = { current: 0, near: 0, critical: 0, totalOverdue: 0 };
+        const ageingTotals = { current: toDecimal(0), near: toDecimal(0), critical: toDecimal(0), totalOverdue: toDecimal(0) };
         for (const invoice of overdueInvoices) {
-            ageing.totalOverdue += invoice.balanceDue;
-            if (invoice.daysOverdue <= 30) ageing.current += invoice.balanceDue;
-            else if (invoice.daysOverdue <= 60) ageing.near += invoice.balanceDue;
-            else ageing.critical += invoice.balanceDue;
+            ageingTotals.totalOverdue = ageingTotals.totalOverdue.plus(invoice.balanceDue);
+            if (invoice.daysOverdue <= 30) ageingTotals.current = ageingTotals.current.plus(invoice.balanceDue);
+            else if (invoice.daysOverdue <= 60) ageingTotals.near = ageingTotals.near.plus(invoice.balanceDue);
+            else ageingTotals.critical = ageingTotals.critical.plus(invoice.balanceDue);
         }
+        const ageing = Object.fromEntries(Object.entries(ageingTotals).map(([key, amount]) => [key, amount.toNumber()]));
 
         return {
             data: {
@@ -378,18 +385,22 @@ class AIReadModelService {
             collectedThisMonth: 0
         };
 
+        let totalCollected = toDecimal(0);
+        let collectedThisMonth = toDecimal(0);
         payments.forEach((payment) => {
             const amount = Number(payment.amount || 0);
             if ((payment.status || 'completed') === 'completed') {
                 summary.completedCount += 1;
-                summary.totalCollected += amount;
+                totalCollected = totalCollected.plus(amount);
                 if (String(payment.date || '').slice(0, 7) === currentMonth) {
-                    summary.collectedThisMonth += amount;
+                    collectedThisMonth = collectedThisMonth.plus(amount);
                 }
             } else {
                 summary.pendingCount += 1;
             }
         });
+        summary.totalCollected = totalCollected.toNumber();
+        summary.collectedThisMonth = collectedThisMonth.toNumber();
 
         return {
             data: {
@@ -426,6 +437,8 @@ class AIReadModelService {
         const expenses = expensesRes.data || [];
         const currentMonth = new Date().toISOString().slice(0, 7);
         const categoryTotals = {};
+        let totalSpend = toDecimal(0);
+        let spendThisMonth = toDecimal(0);
         const summary = {
             totalExpenses: expenses.length,
             totalSpend: 0,
@@ -436,19 +449,21 @@ class AIReadModelService {
         expenses.forEach((expense) => {
             const amount = Number(expense.amount || 0);
             const category = expense.category || 'Other';
-            summary.totalSpend += amount;
+            totalSpend = totalSpend.plus(amount);
             if (String(expense.date || '').slice(0, 7) === currentMonth) {
-                summary.spendThisMonth += amount;
+                spendThisMonth = spendThisMonth.plus(amount);
             }
-            categoryTotals[category] = (categoryTotals[category] || 0) + amount;
+            categoryTotals[category] = (categoryTotals[category] || toDecimal(0)).plus(amount);
         });
+        summary.totalSpend = totalSpend.toNumber();
+        summary.spendThisMonth = spendThisMonth.toNumber();
 
         summary.averageExpense = summary.totalExpenses > 0
-            ? Number((summary.totalSpend / summary.totalExpenses).toFixed(2))
+            ? totalSpend.div(summary.totalExpenses).toDecimalPlaces(2).toNumber()
             : 0;
 
         const topCategories = Object.entries(categoryTotals)
-            .map(([category, amount]) => ({ category, amount }))
+            .map(([category, amount]) => ({ category, amount: amount.toNumber() }))
             .sort((a, b) => Number(b.amount) - Number(a.amount))
             .slice(0, 5);
 

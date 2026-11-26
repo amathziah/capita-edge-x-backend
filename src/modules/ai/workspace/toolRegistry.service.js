@@ -2,6 +2,7 @@ import { supabase } from '../../../core/database/supabase.js';
 import aiReadModelService from './readModel.service.js';
 import aiSemanticSearchService from '../search/semantic.service.js';
 import aiActionExecutorService from '../actions/executor.service.js';
+import { toDecimal } from '../../../core/lib/financialMath.js';
 
 const TOOL_DEFINITIONS = {
     get_dashboard_snapshot: {
@@ -49,7 +50,7 @@ const TOOL_DEFINITIONS = {
     get_knowledge_base: {
         id: 'get_knowledge_base',
         label: 'Business Knowledge',
-        description: 'Searches the user\'s uploaded business knowledge base policies, guidelines, and rules. Use for queries asking about rules, general compliance knowledge, support policies, office hours, handling refunds, etc.',
+        description: 'Searches the organization\'s business knowledge using semantic vector similarity and keyword matching. Returns source excerpts. Use for policies, procedures, compliance guidance, support rules, office hours, refunds, and other uploaded business knowledge.',
         uiComponent: null,
         category: 'knowledge',
         supportsSemanticSearch: true
@@ -288,11 +289,11 @@ class AIToolRegistryService {
             case 'get_business_metrics_summary':
                 return this.getBusinessMetricsSummary(organizationId);
             case 'create_customer':
-                return { data: await aiActionExecutorService.createCustomer({ data: args }, context) };
+                return { data: aiActionExecutorService.prepareAction('create_customer', args) };
             case 'create_invoice_draft':
-                return { data: await aiActionExecutorService.createInvoiceDraft({ data: args }, context) };
+                return { data: aiActionExecutorService.prepareAction('create_invoice_draft', args) };
             case 'send_reminder':
-                return { data: await aiActionExecutorService.sendReminder({ data: args }, context) };
+                return { data: aiActionExecutorService.prepareAction('send_reminder', args) };
             default:
                 throw new Error(`Unknown AI tool: ${toolId}`);
         }
@@ -306,38 +307,38 @@ class AIToolRegistryService {
             aiReadModelService.getDashboardSnapshot(organizationId)
         ]);
 
-        const cashOnHand = snapshot?.data?.safeToSpend?.cashOnHand || 0;
-        const safeToSpend = snapshot?.data?.safeToSpend?.safeToSpend || 0;
+        const cashOnHand = toDecimal(snapshot?.data?.safeToSpend?.cashOnHand || 0);
+        const safeToSpend = toDecimal(snapshot?.data?.safeToSpend?.safeToSpend || 0);
 
         // Expected cash inflows: invoices due in next 30 days
         const today = new Date();
         const in30Days = new Date(today.getTime() + 30 * 24 * 60 * 60 * 1000);
         const overdueAmount = invoices?.data?.summary?.overdueAmount || 0;
         const totalOutstanding = invoices?.data?.summary?.totalOutstanding || 0;
-        const expectedInflows = totalOutstanding * 0.6; // conservative 60% collection rate
+        const expectedInflows = toDecimal(totalOutstanding).mul('0.6'); // conservative 60% collection rate
 
         // Expected outflows: avg monthly expenses projected forward
         const monthlyBurn = expenses?.data?.summary?.spendThisMonth || 0;
-        const projectedOutflows = monthlyBurn;
+        const projectedOutflows = toDecimal(monthlyBurn);
 
-        const netCash30Days = cashOnHand + expectedInflows - projectedOutflows;
-        const isShortfall = netCash30Days < 0;
-        const shortfallAmount = isShortfall ? Math.abs(netCash30Days) : 0;
-        const daysUntilShortfall = isShortfall && monthlyBurn > 0
-            ? Math.floor(cashOnHand / (monthlyBurn / 30))
+        const netCash30Days = cashOnHand.plus(expectedInflows).minus(projectedOutflows);
+        const isShortfall = netCash30Days.isNegative();
+        const shortfallAmount = isShortfall ? netCash30Days.abs() : toDecimal(0);
+        const daysUntilShortfall = isShortfall && toDecimal(monthlyBurn).gt(0)
+            ? cashOnHand.div(toDecimal(monthlyBurn).div(30)).floor().toNumber()
             : null;
 
-        const riskLevel = isShortfall ? 'high' : netCash30Days < monthlyBurn ? 'medium' : 'low';
+        const riskLevel = isShortfall ? 'high' : netCash30Days.lt(monthlyBurn) ? 'medium' : 'low';
 
         return {
             data: {
-                cashOnHand,
-                safeToSpend,
-                expectedInflows: Math.round(expectedInflows),
-                projectedOutflows: Math.round(projectedOutflows),
-                netCash30Days: Math.round(netCash30Days),
+                cashOnHand: cashOnHand.toNumber(),
+                safeToSpend: safeToSpend.toNumber(),
+                expectedInflows: expectedInflows.toDecimalPlaces(0).toNumber(),
+                projectedOutflows: projectedOutflows.toDecimalPlaces(0).toNumber(),
+                netCash30Days: netCash30Days.toDecimalPlaces(0).toNumber(),
                 isShortfall,
-                shortfallAmount: Math.round(shortfallAmount),
+                shortfallAmount: shortfallAmount.toDecimalPlaces(0).toNumber(),
                 daysUntilShortfall,
                 riskLevel,
                 overdueReceivables: overdueAmount,
@@ -391,9 +392,9 @@ class AIToolRegistryService {
 
         const patterns = customerIds.map(customerId => {
             const pmts = byCustomer[customerId];
-            const totalPaid = pmts.reduce((s, p) => s + (p.amount || 0), 0);
+            const totalPaid = pmts.reduce((s, p) => s.plus(p.amount || 0), toDecimal(0));
             const count = pmts.length;
-            const avgAmount = count > 0 ? totalPaid / count : 0;
+            const avgAmount = count > 0 ? totalPaid.div(count) : toDecimal(0);
 
             // Classify payment frequency
             const dates = pmts.map(p => new Date(p.date || p.created_at)).sort((a, b) => a - b);
@@ -407,9 +408,9 @@ class AIToolRegistryService {
             return {
                 customerId,
                 name: nameMap[customerId] || 'Unknown',
-                totalPaid: Math.round(totalPaid),
+                totalPaid: totalPaid.toDecimalPlaces(0).toNumber(),
                 paymentCount: count,
-                avgPaymentAmount: Math.round(avgAmount),
+                avgPaymentAmount: avgAmount.toDecimalPlaces(0).toNumber(),
                 avgDaysBetweenPayments: avgGapDays,
                 reliability,
                 lastPaymentDate: dates[dates.length - 1]?.toISOString().slice(0, 10) || null
@@ -449,14 +450,14 @@ class AIToolRegistryService {
 
         const cashIn = payments?.data?.summary?.totalCollected || 0;
         const cashOut = expenses?.data?.summary?.totalSpend || 0;
-        const netCashFlow = cashIn - cashOut;
-        const trend = netCashFlow > 0 ? 'positive' : netCashFlow < 0 ? 'negative' : 'neutral';
+        const netCashFlow = toDecimal(cashIn).minus(cashOut);
+        const trend = netCashFlow.gt(0) ? 'positive' : netCashFlow.lt(0) ? 'negative' : 'neutral';
 
         return {
             data: {
                 cashIn,
                 cashOut,
-                netCashFlow,
+                netCashFlow: netCashFlow.toNumber(),
                 trend,
                 cashOnHand: snapshot?.data?.safeToSpend?.cashOnHand || 0,
                 safeToSpend: snapshot?.data?.safeToSpend?.safeToSpend || 0
@@ -478,16 +479,16 @@ class AIToolRegistryService {
 
         const revenue = snapshot?.data?.stats?.total_revenue || 0;
         const totalExpenses = snapshot?.data?.stats?.total_expenses || 0;
-        const netProfit = revenue - totalExpenses;
-        const profitMargin = revenue > 0 ? (netProfit / revenue) * 100 : 0;
+        const netProfit = toDecimal(revenue).minus(totalExpenses);
+        const profitMargin = toDecimal(revenue).gt(0) ? netProfit.div(revenue).mul(100) : toDecimal(0);
 
         return {
             data: {
                 revenue,
                 totalExpenses,
-                netProfit: Math.round(netProfit * 100) / 100,
-                profitMargin: Math.round(profitMargin * 10) / 10,
-                expenseRatio: revenue > 0 ? Math.round((totalExpenses / revenue) * 1000) / 10 : 0
+                netProfit: netProfit.toDecimalPlaces(2).toNumber(),
+                profitMargin: profitMargin.toDecimalPlaces(1).toNumber(),
+                expenseRatio: toDecimal(revenue).gt(0) ? toDecimal(totalExpenses).div(revenue).mul(100).toDecimalPlaces(1).toNumber() : 0
             },
             meta: {
                 source: 'get_profitability_analysis',
@@ -509,17 +510,17 @@ class AIToolRegistryService {
 
         if (error) throw error;
 
-        const totalPaid = (payments || []).reduce((sum, p) => sum + (p.amount || 0), 0);
+        const totalPaid = (payments || []).reduce((sum, p) => sum.plus(p.amount || 0), toDecimal(0));
         const paymentCount = (payments || []).length;
-        const avgPayment = paymentCount > 0 ? totalPaid / paymentCount : 0;
+        const avgPayment = paymentCount > 0 ? totalPaid.div(paymentCount) : toDecimal(0);
 
         return {
             data: {
                 customerId,
                 payments: payments || [],
-                totalPaid: Math.round(totalPaid * 100) / 100,
+                totalPaid: totalPaid.toDecimalPlaces(2).toNumber(),
                 paymentCount,
-                averagePayment: Math.round(avgPayment * 100) / 100
+                averagePayment: avgPayment.toDecimalPlaces(2).toNumber()
             },
             meta: {
                 source: 'payments',
@@ -587,13 +588,13 @@ class AIToolRegistryService {
 
         const revenue = snapshot?.data?.stats?.total_revenue || 0;
         const totalExpenses = snapshot?.data?.stats?.total_expenses || 0;
-        const netProfit = revenue - totalExpenses;
+        const netProfit = toDecimal(revenue).minus(totalExpenses);
         
         return {
             data: {
                 revenue,
                 totalExpenses,
-                netProfit,
+                netProfit: netProfit.toNumber(),
                 profitMargin: snapshot?.data?.stats?.profit_margin || 0,
                 cashPosition: snapshot?.data?.safeToSpend?.safeToSpend || 0,
                 collectionRate: invoices?.data?.summary?.paidCount || 0,

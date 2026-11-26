@@ -16,10 +16,11 @@ class CircuitBreakerService {
 
     getBreaker(name, options = {}) {
         if (!this.breakers.has(name)) {
-            const breaker = new CircuitBreaker(async (...args) => {
-                const fn = options.fn;
-                return fn ? fn(...args) : Promise.resolve(null);
-            }, { ...this.options, ...options });
+            const breakerOptions = { ...options };
+            delete breakerOptions.fn;
+            // Pass the operation as an argument so a cached breaker can safely
+            // serve concurrent calls with different closures.
+            const breaker = new CircuitBreaker(async (operation, ...args) => operation(...args), { ...this.options, ...breakerOptions });
 
             breaker.on('open', () => {
                 console.warn(`[CircuitBreaker] ${name} opened`);
@@ -41,7 +42,8 @@ class CircuitBreakerService {
     async fire(name, options = {}, ...args) {
         const breaker = this.getBreaker(name, options);
         try {
-            return await breaker.fire(...args);
+            if (typeof options.fn !== 'function') throw new TypeError(`Circuit ${name} requires an operation`);
+            return await breaker.fire(options.fn, ...args);
         } catch (err) {
             if (breaker.status?.states?.open) {
                 console.error(`[CircuitBreaker] ${name} is open, using fallback`);

@@ -34,7 +34,7 @@ class AISessionManagerService {
         
         if (!session) {
             // Try to load from database
-            session = await this.loadSession(organizationId, sessionKey);
+            session = await this.loadSession(organizationId, userId, sessionKey);
         }
 
         if (!session) {
@@ -86,13 +86,14 @@ class AISessionManagerService {
     /**
      * Load session from database
      */
-    async loadSession(organizationId, sessionId) {
+    async loadSession(organizationId, userId, sessionId) {
         try {
             const { data, error } = await supabase
                 .from('ai_sessions')
                 .select('*')
                 .eq('id', sessionId)
                 .eq('organization_id', organizationId)
+                .eq('user_id', userId)
                 .single();
 
             if (error || !data) return null;

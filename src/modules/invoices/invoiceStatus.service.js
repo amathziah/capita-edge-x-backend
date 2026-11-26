@@ -1,3 +1,5 @@
+import { toDecimal } from '../../core/lib/financialMath.js';
+
 const LEGACY_TO_CANONICAL_STATUS = {
     pending: 'sent',
     overdue: 'sent',
@@ -16,7 +18,8 @@ export const getInvoiceAmounts = (invoice = {}) => {
     const totalAmount = Number(invoice.net_receivable ?? invoice.netReceivable ?? invoice.total ?? 0);
     const totalPaid = Number(invoice.amount_paid ?? invoice.amountPaid ?? 0);
     const persistedBalanceDue = invoice.balance_due ?? invoice.balanceDue;
-    const computedBalanceDue = Math.max(totalAmount - totalPaid, 0);
+    const rawBalanceDue = toDecimal(totalAmount).minus(totalPaid);
+    const computedBalanceDue = rawBalanceDue.isNegative() ? 0 : rawBalanceDue.toNumber();
     const balanceDue = (totalAmount > 0 || totalPaid > 0)
         ? computedBalanceDue
         : persistedBalanceDue !== undefined

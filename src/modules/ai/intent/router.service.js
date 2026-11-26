@@ -118,7 +118,7 @@ Reply with ONLY a JSON object, no markdown, no commentary:
             try {
                 const model = this.runtime.getModel(modelName, true);
                 if (!model) continue;
-                const result = await model.generateContent({
+                const result = await this.runtime.generateContent(modelName, model, {
                     contents: [{ role: 'user', parts: [{ text: prompt }] }]
                 });
                 const text = result?.response?.candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '';

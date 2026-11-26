@@ -1,397 +1,271 @@
-/**
- * AI Semantic Search Service
- * 
- * Advanced knowledge base search using:
- * - TF-IDF scoring
- * - Keyword expansion with synonyms
- * - Context-aware ranking
- * - Related term matching
- */
-
+import crypto from 'crypto';
 import { supabase } from '../../../core/database/supabase.js';
+import circuitBreakerService from '../../../core/services/circuitBreaker.service.js';
 
+const EMBEDDING_MODEL = 'gemini-embedding-001';
+const EMBEDDING_DIMENSIONS = 768;
+const CHUNK_SIZE = 1200;
+const CHUNK_OVERLAP = 160;
+const MAX_RESULTS = 8;
+
+/**
+ * Organization-scoped hybrid retrieval for business knowledge.
+ * Embeddings and full-text search are combined in Postgres using reciprocal
+ * rank fusion. TF-IDF remains only as a resilience fallback when the vector
+ * index/migration or embedding provider is unavailable.
+ */
 class AISemanticSearchService {
     constructor() {
-        this.stopWords = new Set([
-            'the', 'a', 'an', 'and', 'or', 'but', 'is', 'are', 'was', 'were',
-            'be', 'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did',
-            'will', 'would', 'could', 'should', 'may', 'might', 'must', 'shall',
-            'to', 'of', 'in', 'for', 'on', 'with', 'at', 'by', 'from', 'as',
-            'into', 'through', 'during', 'before', 'after', 'above', 'below',
-            'between', 'under', 'again', 'further', 'then', 'once', 'here',
-            'there', 'when', 'where', 'why', 'how', 'all', 'each', 'few',
-            'more', 'most', 'other', 'some', 'such', 'no', 'nor', 'not',
-            'only', 'own', 'same', 'so', 'than', 'too', 'very', 'can', 'it',
-            'this', 'that', 'these', 'those', 'what', 'which', 'who', 'whom',
-            'i', 'me', 'my', 'we', 'our', 'you', 'your', 'he', 'him', 'his',
-            'she', 'her', 'they', 'them', 'their', 'its', 'am', 'about'
-        ]);
-
-        this.synonymGroups = {
-            'gst': ['goods and services tax', 'gst', ' Goods & Services Tax '],
-            'tds': ['tax deducted at source', 'tds', 'withholding tax'],
-            'invoice': ['bill', 'receipt', 'tax invoice', 'commercial invoice'],
-            'payment': ['receipt', 'settlement', 'transaction', 'collection'],
-            'expense': ['cost', 'expenditure', 'spending', 'outflow'],
-            'customer': ['client', 'buyer', 'customer', 'patron'],
-            'compliance': ['regulation', 'adherence', 'rules', 'requirements'],
-            'deadline': ['due date', 'last date', 'last day', 'submission date'],
-            'filing': ['submission', 'return', 'report', 'declaration'],
-            'tax': ['taxation', 'taxes', 'levy', 'duty'],
-            'business': ['company', 'firm', 'enterprise', 'organization'],
-            'revenue': ['income', 'earnings', 'sales', 'turnover'],
-            'profit': ['gain', 'earnings', 'net income', 'margin'],
-            'cash': ['money', 'funds', 'liquidity', 'capital'],
-            'overdue': ['late', 'delayed', 'past due', 'unpaid']
-        };
-
-        this.domainKeywords = {
-            invoices: ['invoice', 'bill', 'receipt', 'due date', 'payment', 'customer', 'tax invoice', 'gst invoice', 'igst', 'cgst', 'sgst', 'taxable', 'total', 'subtotal', 'balance'],
-            payments: ['payment', 'receipt', 'collection', 'received', 'transaction', 'settlement', 'method', 'cash', 'cheque', 'upi', 'bank transfer', 'mode'],
-            expenses: ['expense', 'cost', 'spending', 'vendor', 'supplier', 'category', 'amount', 'date', 'description', 'receipt'],
-            compliance: ['gst', 'tds', 'filing', 'return', 'deadline', 'due date', 'form', 'section', 'tax', 'compliance', 'registration', 'certificate'],
-            customers: ['customer', 'client', 'buyer', 'contact', 'email', 'phone', 'address', 'name', 'business'],
-            general: ['business', 'finance', 'accounting', 'record', 'report', 'summary', 'overview']
-        };
-
-        this.maxResults = 10;
-        this.minScoreThreshold = 0.1;
+        this.embeddingApiKey = process.env.GEMINI_API_KEY;
     }
 
-    /**
-     * Main search method - semantic search across knowledge base
-     */
-    async search(organizationId, query, options = {}) {
-        const { domain, limit = this.maxResults, includeContent = true } = options;
+    _documentHash(entry) {
+        return crypto.createHash('sha256').update(JSON.stringify({
+            title: entry.title || '',
+            category: entry.category || '',
+            content: entry.content || '',
+            tags: entry.tags || []
+        })).digest('hex');
+    }
 
-        if (!organizationId || !query) {
-            return { results: [], total: 0, query: '' };
+    _splitIntoChunks(text) {
+        const normalized = String(text || '').replace(/\s+/g, ' ').trim();
+        if (!normalized) return [];
+
+        const chunks = [];
+        let start = 0;
+        while (start < normalized.length) {
+            let end = Math.min(start + CHUNK_SIZE, normalized.length);
+            if (end < normalized.length) {
+                const boundary = normalized.lastIndexOf(' ', end);
+                if (boundary > start + Math.floor(CHUNK_SIZE * 0.65)) end = boundary;
+            }
+            chunks.push(normalized.slice(start, end).trim());
+            if (end >= normalized.length) break;
+            start = Math.max(start + 1, end - CHUNK_OVERLAP);
+        }
+        return chunks;
+    }
+
+    async _embedTexts(texts, taskType) {
+        if (!this.embeddingApiKey) throw new Error('Gemini API key is not configured for knowledge embeddings.');
+        if (!texts.length) return [];
+
+        const embeddings = [];
+        for (let start = 0; start < texts.length; start += 100) {
+            const batch = texts.slice(start, start + 100);
+            const payload = await circuitBreakerService.fire(`gemini:${EMBEDDING_MODEL}`, {
+                fn: async () => {
+                    const response = await fetch(
+                        `https://generativelanguage.googleapis.com/v1beta/models/${EMBEDDING_MODEL}:batchEmbedContents`,
+                        {
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'x-goog-api-key': this.embeddingApiKey
+                            },
+                            body: JSON.stringify({
+                                requests: batch.map(text => ({
+                                    model: `models/${EMBEDDING_MODEL}`,
+                                    content: { parts: [{ text }] },
+                                    taskType,
+                                    outputDimensionality: EMBEDDING_DIMENSIONS
+                                }))
+                            })
+                        }
+                    );
+                    const body = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        const error = new Error(body?.error?.message || `Embedding request failed (${response.status}).`);
+                        error.status = response.status;
+                        throw error;
+                    }
+                    return body;
+                }
+            });
+            embeddings.push(...(payload.embeddings || []).map(item => item.values || []));
+        }
+        if (embeddings.length !== texts.length || embeddings.some(v => v.length !== EMBEDDING_DIMENSIONS)) {
+            throw new Error('Embedding provider returned an unexpected vector shape.');
+        }
+        return embeddings;
+    }
+
+    async indexEntry(entry, organizationId) {
+        if (!organizationId || !entry?.id || !entry?.content) {
+            throw new Error('Knowledge entry id, content, and organization are required for indexing.');
+        }
+        if (String(entry.organization_id) !== String(organizationId)) {
+            throw new Error('Knowledge entry does not belong to this organization.');
         }
 
-        // Get all knowledge base entries
-        const { data: knowledge, error } = await supabase
-            .from('business_knowledge')
-            .select('*')
-            .eq('organization_id', organizationId);
-
-        if (error || !knowledge || knowledge.length === 0) {
-            return { results: [], total: 0, query, hasKnowledgeBase: false };
+        const documentHash = this._documentHash(entry);
+        const { data: current, error: currentError } = await supabase
+            .from('business_knowledge_chunks')
+            .select('id, document_hash')
+            .eq('organization_id', organizationId)
+            .eq('business_knowledge_id', entry.id);
+        if (currentError) throw currentError;
+        if (current?.length && current.every(chunk => chunk.document_hash === documentHash)) {
+            return { indexed: false, reason: 'unchanged', chunks: current.length };
         }
 
-        // Expand query with synonyms
-        const expandedQuery = this.expandQuery(query);
-        
-        // Calculate TF-IDF scores
-        const queryTerms = this.tokenize(expandedQuery);
-        const documentScores = this.calculateDocumentScores(knowledge, queryTerms, domain);
-
-        // Sort by score
-        documentScores.sort((a, b) => b.score - a.score);
-
-        // Filter by threshold and limit
-        const filteredResults = documentScores
-            .filter(doc => doc.score >= this.minScoreThreshold)
-            .slice(0, limit);
-
-        // Format results
-        const results = filteredResults.map(doc => ({
-            id: doc.entry.id,
-            title: doc.entry.title,
-            category: doc.entry.category,
-            content: includeContent ? doc.entry.content : null,
-            tags: doc.entry.tags || [],
-            score: doc.score,
-            matchedTerms: doc.matchedTerms,
-            domain: this.detectDomain(doc.entry.title, doc.entry.content),
-            highlights: this.generateHighlights(doc.entry.content, queryTerms)
+        const header = [entry.title, entry.category, ...(entry.tags || [])].filter(Boolean).join('\n');
+        const chunks = this._splitIntoChunks(entry.content);
+        const texts = chunks.map(chunk => `${header}\n\n${chunk}`);
+        const vectors = await this._embedTexts(texts, 'RETRIEVAL_DOCUMENT');
+        const rows = chunks.map((content, chunkIndex) => ({
+            organization_id: organizationId,
+            business_knowledge_id: entry.id,
+            chunk_index: chunkIndex,
+            document_hash: documentHash,
+            title: entry.title,
+            category: entry.category,
+            tags: entry.tags || [],
+            content,
+            embedding: `[${vectors[chunkIndex].join(',')}]`
         }));
 
+        if (rows.length) {
+            const { error } = await supabase
+                .from('business_knowledge_chunks')
+                .upsert(rows, { onConflict: 'business_knowledge_id,chunk_index' });
+            if (error) throw error;
+        }
+
+        const { error: staleError } = await supabase
+            .from('business_knowledge_chunks')
+            .delete()
+            .eq('organization_id', organizationId)
+            .eq('business_knowledge_id', entry.id)
+            .gte('chunk_index', rows.length);
+        if (staleError) throw staleError;
+
+        return { indexed: true, chunks: rows.length };
+    }
+
+    async reindexOrganization(organizationId, { entryId } = {}) {
+        if (!organizationId) throw new Error('Organization is required.');
+        let query = supabase
+            .from('business_knowledge')
+            .select('id, organization_id, title, category, content, tags')
+            .eq('organization_id', organizationId);
+        if (entryId) query = query.eq('id', entryId);
+
+        const { data: entries, error } = await query;
+        if (error) throw error;
+
+        const results = [];
+        for (const entry of entries || []) {
+            results.push({ id: entry.id, ...(await this.indexEntry(entry, organizationId)) });
+        }
         return {
-            results,
-            total: filteredResults.length,
-            query: expandedQuery,
-            hasKnowledgeBase: true,
-            searchMetadata: {
-                originalQuery: query,
-                expandedQuery,
-                termsUsed: queryTerms,
-                domainFilter: domain
-            }
+            processed: results.length,
+            indexed: results.filter(result => result.indexed).length,
+            unchanged: results.filter(result => !result.indexed).length,
+            results
         };
     }
 
-    /**
-     * Expand query with synonyms and related terms
-     */
-    expandQuery(query) {
-        const normalizedQuery = String(query || '').toLowerCase();
-        const terms = this.tokenize(normalizedQuery);
-        const expandedTerms = new Set(terms);
-
-        for (const term of terms) {
-            // Add synonyms
-            if (this.synonymGroups[term]) {
-                this.synonymGroups[term].forEach(synonym => {
-                    expandedTerms.add(synonym);
-                });
-            }
-
-            // Add related terms
-            const relatedTerms = this.findRelatedTerms(term);
-            relatedTerms.forEach(rt => expandedTerms.add(rt));
-        }
-
-        return Array.from(expandedTerms).join(' ');
-    }
-
-    /**
-     * Find related terms from domain keywords
-     */
-    findRelatedTerms(term) {
-        const relatedTerms = [];
-
-        // Check if term matches any domain
-        for (const [domain, keywords] of Object.entries(this.domainKeywords)) {
-            if (keywords.includes(term)) {
-                relatedTerms.push(...keywords.filter(k => k !== term));
-            }
-        }
-
-        // Add common business terms based on categories
-        if (['revenue', 'income', 'sales'].includes(term)) {
-            relatedTerms.push('money', 'cash', 'collection', 'payment');
-        }
-        if (['expense', 'cost', 'spend'].includes(term)) {
-            relatedTerms.push('vendor', 'supplier', 'category', 'amount');
-        }
-        if (['overdue', 'late', 'pending'].includes(term)) {
-            relatedTerms.push('due date', 'payment', 'collection', 'follow up');
-        }
-
-        return relatedTerms;
-    }
-
-    /**
-     * Tokenize query into terms
-     */
-    tokenize(text) {
-        return String(text || '')
-            .toLowerCase()
-            .replace(/[^a-z0-9\s]/g, ' ')
-            .split(/\s+/)
-            .filter(term => term.length > 2 && !this.stopWords.has(term));
-    }
-
-    /**
-     * Calculate TF-IDF scores for documents
-     */
-    calculateDocumentScores(documents, queryTerms, domainFilter = null) {
-        const scores = [];
-
-        // Calculate document frequencies
-        const termDocFrequency = {};
-        for (const doc of documents) {
-            const docTerms = new Set(this.tokenize(`${doc.title} ${doc.content || ''}`));
-            for (const term of queryTerms) {
-                if (docTerms.has(term)) {
-                    termDocFrequency[term] = (termDocFrequency[term] || 0) + 1;
-                }
-            }
-        }
-
-        for (const doc of documents) {
-            // Skip if domain filter doesn't match
-            if (domainFilter && !this.matchesDomain(doc, domainFilter)) {
-                continue;
-            }
-
-            const docText = `${doc.title} ${doc.content || ''} ${(doc.tags || []).join(' ')}`;
-            const docTerms = this.tokenize(docText);
-            const docTermSet = new Set(docTerms);
-
-            let score = 0;
-            const matchedTerms = [];
-
-            // Calculate TF-IDF score
-            for (const queryTerm of queryTerms) {
-                if (docTermSet.has(queryTerm)) {
-                    // Term frequency in document
-                    const tf = docTerms.filter(t => t === queryTerm).length;
-                    
-                    // Inverse document frequency
-                    const docFreq = termDocFrequency[queryTerm] || 1;
-                    const idf = Math.log(documents.length / docFreq);
-
-                    // TF-IDF score
-                    const termScore = (1 + Math.log(tf)) * idf;
-                    score += termScore;
-                    
-                    if (!matchedTerms.includes(queryTerm)) {
-                        matchedTerms.push(queryTerm);
-                    }
-                }
-
-                // Bonus for title matches
-                if (doc.title?.toLowerCase().includes(queryTerm)) {
-                    score += 0.5;
-                }
-
-                // Bonus for tag matches
-                if (doc.tags?.some(tag => tag.toLowerCase().includes(queryTerm))) {
-                    score += 0.3;
-                }
-            }
-
-            // Normalize by query length
-            if (queryTerms.length > 0) {
-                score = score / Math.sqrt(queryTerms.length);
-            }
-
-            // Category boost
-            const categoryBoost = this.getCategoryBoost(doc.category, queryTerms);
-            score += categoryBoost;
-
-            scores.push({
-                entry: doc,
-                score,
-                matchedTerms
-            });
-        }
-
-        return scores;
-    }
-
-    /**
-     * Check if document matches domain filter
-     */
-    matchesDomain(doc, domain) {
-        const category = (doc.category || '').toLowerCase();
-        return category.includes(domain.toLowerCase());
-    }
-
-    /**
-     * Get category boost based on query terms
-     */
-    getCategoryBoost(category, queryTerms) {
-        if (!category) return 0;
-
-        const categoryLower = category.toLowerCase();
-        let boost = 0;
-
-        for (const term of queryTerms) {
-            if (this.domainKeywords[categoryLower]?.includes(term)) {
-                boost += 0.2;
-            }
-        }
-
-        return boost;
-    }
-
-    /**
-     * Detect domain from content
-     */
-    detectDomain(title, content) {
-        const text = `${title || ''} ${content || ''}`.toLowerCase();
-
-        const domainScores = {};
-
-        for (const [domain, keywords] of Object.entries(this.domainKeywords)) {
-            let score = 0;
-            for (const keyword of keywords) {
-                if (text.includes(keyword)) {
-                    score += 1;
-                }
-            }
-            domainScores[domain] = score;
-        }
-
-        // Find highest scoring domain
-        let maxScore = 0;
-        let detectedDomain = 'general';
-
-        for (const [domain, score] of Object.entries(domainScores)) {
-            if (score > maxScore) {
-                maxScore = score;
-                detectedDomain = domain;
-            }
-        }
-
-        return detectedDomain;
-    }
-
-    /**
-     * Generate content highlights
-     */
-    generateHighlights(content, queryTerms) {
-        if (!content || !queryTerms || queryTerms.length === 0) {
-            return [];
-        }
-
-        const highlights = [];
-        const contentLower = content.toLowerCase();
-
-        // Find sentences containing query terms
-        const sentences = content.split(/[.!?]+/);
-
-        for (const sentence of sentences) {
-            const sentenceLower = sentence.toLowerCase();
-            for (const term of queryTerms) {
-                if (sentenceLower.includes(term.toLowerCase())) {
-                    // Extract relevant portion
-                    const maxLength = 150;
-                    let highlight = sentence.trim();
-                    if (highlight.length > maxLength) {
-                        const termIndex = highlight.toLowerCase().indexOf(term.toLowerCase());
-                        const start = Math.max(0, termIndex - 50);
-                        const end = Math.min(highlight.length, termIndex + 100);
-                        highlight = (start > 0 ? '...' : '') + highlight.slice(start, end) + (end < highlight.length ? '...' : '');
-                    }
-                    highlights.push(highlight);
-                    break;
-                }
-            }
-
-            if (highlights.length >= 3) break;
-        }
-
-        return highlights;
-    }
-
-    /**
-     * Get relevant knowledge for specific topics
-     */
-    async getTopicKnowledge(organizationId, topics) {
-        const results = [];
-
-        for (const topic of topics) {
-            const searchResult = await this.search(organizationId, topic, { limit: 3 });
-            results.push({
-                topic,
-                knowledge: searchResult.results
-            });
-        }
-
-        return results;
-    }
-
-    /**
-     * Get compliance-related knowledge
-     */
-    async getComplianceKnowledge(organizationId, query) {
-        return this.search(organizationId, query, { 
-            domain: 'compliance',
-            limit: 5 
+    async _vectorSearch(organizationId, query, limit) {
+        const [embedding] = await this._embedTexts([query], 'RETRIEVAL_QUERY');
+        const { data, error } = await supabase.rpc('hybrid_search_business_knowledge', {
+            p_organization_id: organizationId,
+            p_query: query,
+            p_query_embedding: `[${embedding.join(',')}]`,
+            p_match_count: limit
         });
+        if (error) throw error;
+        return data || [];
     }
 
-    /**
-     * Get invoice-related knowledge
-     */
-    async getInvoiceKnowledge(organizationId, query) {
-        return this.search(organizationId, query, { 
-            domain: 'invoices',
-            limit: 5 
-        });
+    _tokenize(text) {
+        return String(text || '').toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || [];
+    }
+
+    async _keywordFallback(organizationId, query, limit) {
+        const { data, error } = await supabase
+            .from('business_knowledge')
+            .select('id, title, category, content, tags')
+            .eq('organization_id', organizationId);
+        if (error) throw error;
+
+        const terms = [...new Set(this._tokenize(query))];
+        const ranked = (data || []).map(entry => {
+            const text = `${entry.title} ${entry.category} ${entry.content} ${(entry.tags || []).join(' ')}`.toLowerCase();
+            const matches = terms.filter(term => text.includes(term));
+            return { entry, score: terms.length ? matches.length / terms.length : 0, matchedTerms: matches };
+        }).filter(result => result.score > 0)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, limit);
+
+        return ranked.map(({ entry, score, matchedTerms }) => ({
+            business_knowledge_id: entry.id,
+            title: entry.title,
+            category: entry.category,
+            tags: entry.tags || [],
+            content: entry.content,
+            score,
+            matched_terms: matchedTerms,
+            retrieval: 'keyword_fallback'
+        }));
+    }
+
+    async search(organizationId, query, options = {}) {
+        const limit = Math.max(1, Math.min(Number(options.limit) || MAX_RESULTS, MAX_RESULTS));
+        const normalizedQuery = String(query || '').trim();
+        if (!organizationId || !normalizedQuery) {
+            return { results: [], total: 0, query: normalizedQuery, grounded: false };
+        }
+
+        let results;
+        let retrieval = 'hybrid';
+        try {
+            results = await this._vectorSearch(organizationId, normalizedQuery, limit);
+            if (!results.length) {
+                // Include legacy records until the reindex endpoint has built
+                // their chunk embeddings, and keep useful lexical matches.
+                const lexicalResults = await this._keywordFallback(organizationId, normalizedQuery, limit);
+                if (lexicalResults.length) {
+                    results = lexicalResults;
+                    retrieval = 'keyword_fallback';
+                }
+            }
+        } catch (error) {
+            console.warn('[AI Knowledge Search] Hybrid search unavailable; using keyword fallback:', error.message);
+            retrieval = 'keyword_fallback';
+            results = await this._keywordFallback(organizationId, normalizedQuery, limit);
+        }
+
+        const formattedResults = (results || []).map(result => ({
+            id: result.business_knowledge_id,
+            title: result.title,
+            category: result.category,
+            tags: result.tags || [],
+            content: result.content,
+            score: Number(result.score || 0),
+            matchedTerms: result.matched_terms || [],
+            source: { type: 'business_knowledge', id: result.business_knowledge_id, title: result.title }
+        }));
+
+        // Tool results must use the { data, meta } contract expected by the
+        // orchestrator; otherwise _runTool drops direct-return payloads.
+        return {
+            data: {
+                results: formattedResults,
+                total: formattedResults.length,
+                query: normalizedQuery,
+                retrieval,
+                grounded: formattedResults.length > 0,
+                hasKnowledgeBase: formattedResults.length > 0
+            },
+            meta: {
+                source: 'business_knowledge_chunks',
+                organization_id: organizationId,
+                retrieval,
+                result_count: formattedResults.length
+            }
+        };
     }
 }
 

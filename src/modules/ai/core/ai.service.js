@@ -5,6 +5,8 @@ import AIRuntimeService from './runtime.service.js';
 import AIStructuredTaskService from './structuredTask.service.js';
 import circuitBreakerService from '../../../core/services/circuitBreaker.service.js';
 import aiModelRouterService, { MODEL_FALLBACK_CHAIN } from '../infra/modelRouter.service.js';
+import crypto from 'crypto';
+import { toDecimal } from '../../../core/lib/financialMath.js';
 
 dotenv.config();
 
@@ -12,9 +14,9 @@ dotenv.config();
  * AI Service using Google Gemini API
  * 
  * Strategy:
- * 1. Tier-aware model routing (limits from tierConfig.js — single source of truth)
+ * 1. Ordered model fallback routing (tier limits come from tierConfig.js)
  * 2. TTL-based LRU response cache
- * 3. Monthly plan budget (enforced via Supabase ai_requests table)
+ * 3. Monthly organization quota (Redis counter with durable Postgres reservation)
  * 4. Token bucket rate limiter (prevents Gemini 429s)
  * 5. Rule-based insights (zero API calls)
  * 6. Request deduplication + circuit breaker
@@ -67,8 +69,8 @@ class AIService {
             models: this.models,
             hasModelClient: () => this.runtimeService.hasModelClient(),
             canMakeRequest: () => this._canMakeRequest(),
-            consumeToken: () => this._consumeToken(),
             getModel: this.getModel.bind(this),
+            generateContent: (modelName, model, request) => this.runtimeService.generateContent(modelName, model, request),
             isRetryable: this.isRetryable.bind(this),
             executeWithLock: this.executeWithLock.bind(this),
         });
@@ -84,9 +86,10 @@ class AIService {
     /**
      * Normalize a query string into a stable cache key
      */
-    _cacheKey(prefix, input) {
-        const normalized = input.toLowerCase().trim().replace(/\s+/g, ' ').slice(0, 100);
-        return `${prefix}:${normalized}`;
+    _cacheKey(prefix, input, scope = 'global') {
+        const normalized = String(input || '').toLowerCase().trim().replace(/\s+/g, ' ');
+        const digest = crypto.createHash('sha256').update(normalized).digest('hex');
+        return `${prefix}:${scope}:${digest}`;
     }
 
     /**
@@ -132,13 +135,6 @@ class AIService {
         return this.runtimeService.canMakeRequest();
     }
 
-    /**
-     * Consume one rate limit token
-     */
-    _consumeToken() {
-        return this.runtimeService.consumeToken();
-    }
-
     // ═══════════════════════════════════════════════════════════
     // DAILY BUDGET SYSTEM
     // ═══════════════════════════════════════════════════════════
@@ -155,10 +151,6 @@ class AIService {
      */
     _normalizeTierKey(key) {
         return this.budgetService.normalizeTierKey(key);
-    }
-
-    async _countMonthlyUsageRecords(orgId, firstOfMonthIso) {
-        return this.budgetService.countMonthlyUsageRecords(orgId, firstOfMonthIso);
     }
 
     /**
@@ -181,6 +173,10 @@ class AIService {
      */
     async getBudgetStatus(userId, orgId) {
         return this.budgetService.getBudgetStatus(userId, orgId);
+    }
+
+    async reserveQuery(orgId) {
+        return this.budgetService.reserveQuery(orgId);
     }
 
     // ═══════════════════════════════════════════════════════════
@@ -265,8 +261,8 @@ class AIService {
     /**
      * Audit a generated invoice for risks and suggests improvements
      */
-    async auditInvoice(invoiceData, userId = 'anon') {
-        return this.structuredTaskService.auditInvoice(invoiceData, userId);
+    async auditInvoice(invoiceData, scope = 'global') {
+        return this.structuredTaskService.auditInvoice(invoiceData, scope);
     }
 
     // ═══════════════════════════════════════════════════════════
@@ -315,7 +311,10 @@ class AIService {
         }
 
         const trailingWindow = sorted.slice(-3);
-        const baseline = trailingWindow.reduce((sum, entry) => sum + entry.revenue, 0) / trailingWindow.length;
+        const baseline = trailingWindow.reduce((sum, entry) => sum.plus(entry.revenue), toDecimal(0))
+            .div(trailingWindow.length)
+            .toDecimalPlaces(0)
+            .toNumber();
 
         let monthKey = sorted[sorted.length - 1].month;
         if (!/^\d{4}-\d{2}$/.test(monthKey)) {
@@ -330,7 +329,7 @@ class AIService {
             ...sorted,
             {
                 month: forecastMonth,
-                revenue: Math.round(baseline),
+                revenue: baseline,
                 isForecast: true,
                 provider: 'local_forecast'
             }
@@ -341,16 +340,16 @@ class AIService {
     // COLLECTION DRAFTS — with cache
     // ═══════════════════════════════════════════════════════════
 
-    async generateCollectionDraft(invoice, currency, forceAggressive = false, userId = 'anon') {
-        return this.structuredTaskService.generateCollectionDraft(invoice, forceAggressive, userId);
+    async generateCollectionDraft(invoice, currency, forceAggressive = false, scope = 'global') {
+        return this.structuredTaskService.generateCollectionDraft(invoice, forceAggressive, scope);
     }
 
-    async generateSettlementOffer(invoice, currency, userId = 'anon') {
-        return this.structuredTaskService.generateSettlementOffer(invoice, userId);
+    async generateSettlementOffer(invoice, currency, scope = 'global') {
+        return this.structuredTaskService.generateSettlementOffer(invoice, scope);
     }
 
-    async parseCommand(text, userId = 'anon') {
-        return this.structuredTaskService.parseCommand(text, userId);
+    async parseCommand(text, scope = 'global') {
+        return this.structuredTaskService.parseCommand(text, scope);
     }
 
     /* ========== HELPER METHODS ========== */

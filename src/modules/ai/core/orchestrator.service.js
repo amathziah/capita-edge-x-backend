@@ -24,6 +24,15 @@ const MAX_TOOL_TURNS = 8;
 const SUPPORTED_DOMAINS = ['invoices', 'payments', 'expenses', 'compliance', 'customers'];
 const SKILL_CONFIDENCE_THRESHOLD = 0.7;
 
+const mergeUsage = (primary, secondary) => {
+    if (!secondary) return primary;
+    return {
+        promptTokenCount: (primary?.promptTokenCount || 0) + (secondary.promptTokenCount || 0),
+        candidatesTokenCount: (primary?.candidatesTokenCount || 0) + (secondary.candidatesTokenCount || 0),
+        totalTokenCount: (primary?.totalTokenCount || 0) + (secondary.totalTokenCount || 0)
+    };
+};
+
 class AIOrchestratorService {
     constructor() {
         this.toolRegistry = aiToolRegistryService;
@@ -84,6 +93,8 @@ RESPONSE STYLE
 GROUNDING RULES (a verifier checks every answer)
 - Every number, name, date, and status MUST come from tool results. Never invent figures.
 - If a fact is missing, say so — don't estimate.
+- Mutation tools return a preview that requires a separate user approval. Never say an action is complete until the approved action endpoint confirms success.
+- When get_knowledge_base returns evidence, cite its source title in the answer and do not state policy details absent from those excerpts.
 - For tax/legal topics: append "Verify against your local tax authority before acting."
 
 Markdown allowed. Keep it tight.`;
@@ -200,7 +211,7 @@ Markdown allowed. Keep it tight.`;
             try {
                 const model = this.runtime.getModel(modelName, json);
                 if (!model) continue;
-                const res = await model.generateContent({
+                const res = await this.runtime.generateContent(modelName, model, {
                     contents: [{ role: 'user', parts: [{ text: prompt }] }]
                 });
                 const text = res?.response?.candidates?.[0]?.content?.parts?.map(p => p.text).filter(Boolean).join('') || '';
@@ -239,10 +250,12 @@ Markdown allowed. Keep it tight.`;
         const toolResults = (skillResult.steps || [])
             .filter(s => (s.kind === 'tool' || s.kind === 'mutation') && s.status === 'completed' && s.tool)
             .map(s => ({ ok: true, data: s.result, meta: null }));
+        const verdict = await aiCriticService.verify({ query, finalText, toolCalls, toolResults });
+        const grounded = toolResults.some(result => result.ok);
 
         return {
             text: finalText.trim(),
-            usage: null,
+            usage: verdict.usage || null,
             action: null,
             provider: 'capita:skill',
             data: {
@@ -261,10 +274,15 @@ Markdown allowed. Keep it tight.`;
                     requiresApproval: Boolean(skillResult.requiresApproval)
                 },
                 domain: plan.domain || null,
-                grounded: true,
-                confidence: 'grounded',
+                grounded,
+                confidence: verdict.ok && grounded ? 'grounded' : (grounded ? 'grounded_warning' : 'general'),
                 toolsUsed: toolCalls.map(c => c.name),
-                provenance: toolCalls.map(c => ({ tool: c.name }))
+                provenance: toolCalls.map(c => ({ tool: c.name })),
+                critic: verdict.skipped ? { ok: true, skipped: true, reason: verdict.reason || 'unavailable' } : {
+                    ok: verdict.ok,
+                    hallucinations: verdict.hallucinations || [],
+                    confidence: verdict.confidence
+                }
             },
             budget: await aiService.getBudgetStatus(userId, orgId)
         };
@@ -324,8 +342,6 @@ Markdown allowed. Keep it tight.`;
         let providerModel = null;
 
         for (let turn = 0; turn < MAX_TOOL_TURNS; turn++) {
-            this.runtime.consumeToken();
-
             let response = null;
             for (const modelName of fallbackChain) {
                 try {
@@ -333,7 +349,7 @@ Markdown allowed. Keep it tight.`;
                         tools, systemInstruction, maxOutputTokens: 1200, temperature: 0.4
                     });
                     if (!model) continue;
-                    const result = await model.generateContent({ contents });
+                    const result = await this.runtime.generateContent(modelName, model, { contents });
                     response = result.response;
                     providerModel = modelName;
                     if (response?.usageMetadata) usage = response.usageMetadata;
@@ -379,7 +395,7 @@ Markdown allowed. Keep it tight.`;
                         systemInstruction, maxOutputTokens: 1200, temperature: 0.4
                     });
                     if (!model) continue;
-                    const result = await model.generateContent({ contents });
+                    const result = await this.runtime.generateContent(modelName, model, { contents });
                     finalText = this._extractTextFromResponse(result.response) || 'I could not produce a complete answer.';
                     if (result.response?.usageMetadata) usage = result.response.usageMetadata;
                     providerModel = modelName;
@@ -397,6 +413,15 @@ Markdown allowed. Keep it tight.`;
         let actionPayload = null;
         for (let i = 0; i < toolCalls.length; i++) {
             if (['create_customer', 'create_invoice_draft', 'send_reminder'].includes(toolCalls[i].name) && toolResults[i]?.ok) {
+                const pendingAction = toolResults[i].data;
+                if (pendingAction?.status === 'approval_required') {
+                    actionPayload = {
+                        type: pendingAction.type,
+                        result: pendingAction.data,
+                        requiresApproval: true
+                    };
+                    continue;
+                }
                 const resData = toolResults[i].data?.data || toolResults[i].data;
                 if (resData?.status === 'error') {
                     continue; // Skip rendering action UI for failed backend operations
@@ -414,6 +439,7 @@ Markdown allowed. Keep it tight.`;
 
         // Critic pass — flag (don't block) hallucinations.
         const verdict = await aiCriticService.verify({ query, finalText, toolCalls, toolResults });
+        usage = mergeUsage(usage, verdict.usage);
 
         return {
             text: finalText.trim(),
@@ -462,7 +488,13 @@ Markdown allowed. Keep it tight.`;
             context.organizationId, context.user?.id, context.conversationId
         );
 
-        const cached = await aiCachingService.get('chat', context.organizationId, query);
+        const cacheContext = {
+            userId: context.user?.id,
+            conversationId: context.conversationId,
+            persona: context.businessType,
+            history: context.history || []
+        };
+        const cached = await aiCachingService.get('chat', context.organizationId, query, cacheContext);
         if (cached && !context.skipCache) {
             cached.data.traceId = traceId;
             return cached.data;
@@ -507,7 +539,14 @@ Markdown allowed. Keep it tight.`;
             domain: result.data?.domain
         });
 
-        await aiCachingService.set('chat', context.organizationId, query, result, { persist: true });
+        // Only cache context-free conversational answers. Tool-backed answers can
+        // become stale as soon as invoices, payments, or expenses change.
+        if (result.data?.intent?.intent === 'conversational' && !result.data?.grounded) {
+            await aiCachingService.set('chat', context.organizationId, query, result, {
+                persist: true,
+                context: cacheContext
+            });
+        }
         return result;
     }
 

@@ -1,9 +1,27 @@
 import { supabase } from '../../../core/database/supabase.js';
 import emailService from '../../../core/services/email.service.js';
 import pdfService from '../../invoices/pdf.service.js';
+import { toDecimal } from '../../../core/lib/financialMath.js';
 
 class AIActionExecutorService {
+    prepareAction(type, data = {}) {
+        const preview = { ...data };
+        if (type === 'create_invoice_draft' && Array.isArray(data.items)) {
+            preview.amount = data.items.reduce((sum, item) => {
+                if (!item || typeof item !== 'object') return sum;
+                const quantity = toDecimal(item.quantity ?? 1);
+                const price = toDecimal(item.price ?? 0);
+                return sum.plus(quantity.mul(price));
+            }, toDecimal(0)).toNumber();
+        }
+        return { status: 'approval_required', type, data: preview };
+    }
+
     async execute(action = {}, context = {}) {
+        if (['create_customer', 'create_invoice_draft', 'send_reminder'].includes(action.type)
+            && context.approvalConfirmed !== true) {
+            throw new Error('User approval is required before this action can execute.');
+        }
         switch (action.type) {
             case 'create_customer':
                 return this.createCustomer(action, context);
@@ -86,7 +104,7 @@ class AIActionExecutorService {
 
     async createInvoiceDraft(action = {}, context = {}) {
         const payload = action.data || {};
-        let items = payload.items || [];
+        const items = Array.isArray(payload.items) ? payload.items : [];
         let customerId = payload.customerId;
         let customerEmail = payload.customerEmail || null;
         let customerName = payload.customerName || null;
@@ -99,16 +117,37 @@ class AIActionExecutorService {
             };
         }
         
-        let amount = Number(payload.amount || 0);
-        if (amount <= 0 && items.length > 0) {
-            amount = items.reduce((sum, item) => sum + (Number(item.quantity || 1) * Number(item.price || 0)), 0);
+        for (const item of items) {
+            if (!item || typeof item !== 'object') {
+                return { status: 'error', message: 'Invoice items must be valid line-item objects.' };
+            }
+            const quantity = toDecimal(item.quantity ?? 1);
+            const price = toDecimal(item.price ?? 0);
+            if (!quantity.isFinite() || !quantity.gt(0) || !price.isFinite() || price.isNegative()) {
+                return { status: 'error', message: 'Invoice items must have positive quantities and non-negative prices.' };
+            }
         }
+        const amount = items.reduce((sum, item) => sum.plus(toDecimal(item.quantity ?? 1).mul(item.price ?? 0)), toDecimal(0));
         
-        if (amount <= 0) {
+        if (!amount.isFinite() || !amount.gt(0)) {
             return {
                 status: 'error',
                 message: 'I cannot create an invoice for an amount of 0 or less. Please check the prices provided.'
             };
+        }
+
+        if (customerId) {
+            const { data: customer } = await supabase
+                .from('customers')
+                .select('id, name, email')
+                .eq('id', customerId)
+                .eq('organization_id', context.organizationId)
+                .maybeSingle();
+            if (!customer) {
+                return { status: 'error', message: 'The selected customer was not found in this workspace.' };
+            }
+            customerName = customer.name;
+            customerEmail = customerEmail || customer.email || null;
         }
         
         if (!customerId && (customerName || customerEmail)) {
@@ -157,8 +196,8 @@ class AIActionExecutorService {
                 customer_id: customerId || null,
                 buyer,
                 amount_paid: 0,
-                subtotal: amount,
-                total: amount,
+                subtotal: amount.toNumber(),
+                total: amount.toNumber(),
                 status: 'draft',
                 invoiceNumber,
                 organization_id: context.organizationId,
@@ -176,7 +215,7 @@ class AIActionExecutorService {
                 invoiceId: invoice.id,
                 description: it.description || 'Service',
                 quantity: Number(it.quantity || 1),
-                price: Number(it.price || amount),
+                price: toDecimal(it.price || amount.toString()).toNumber(),
                 organization_id: context.organizationId,
                 sort_order: idx
             }));
@@ -187,7 +226,7 @@ class AIActionExecutorService {
                 invoiceId: invoice.id,
                 description: payload.description || 'Consulting / Services',
                 quantity: 1,
-                price: amount,
+                price: amount.toNumber(),
                 organization_id: context.organizationId,
                 sort_order: 0
             }]).select();

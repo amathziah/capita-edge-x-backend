@@ -19,3 +19,6 @@ database.sqlite
 .DS_Store
 .vscode/
 .idea/
+
+# AI eval output
+tests/eval/results/

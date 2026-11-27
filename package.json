@@ -10,7 +10,9 @@
         "start": "node src/server.js",
         "dev": "node --watch src/server.js",
         "test": "node -e \"console.log('No backend test files configured.')\"",
-        "test:ai": "node -e \"console.log('No backend AI test files configured.')\""
+        "test:ai": "npm run test:eval",
+        "test:eval": "node --import ./tests/eval/lib/register.mjs --test tests/eval/",
+        "eval:ai": "node --import ./tests/eval/lib/register.mjs tests/eval/run.mjs"
     },
     "dependencies": {
         "@google/generative-ai": "^0.24.1",

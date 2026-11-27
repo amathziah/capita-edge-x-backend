@@ -103,7 +103,7 @@ ${forecastAvailable ? 'End with one sentence on whether the gap is closeable in 
 Markdown bullets. No filler.`;
 
         try {
-            recommendation = await callLLM(prompt, { maxTokens: 700, temperature: 0.3 });
+            recommendation = await callLLM(prompt, { maxTokens: 1500, temperature: 0.3 });
         } catch {
             recommendation = '';
         }

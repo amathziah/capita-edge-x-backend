@@ -49,21 +49,29 @@ class AIRuntimeService {
         this.rateBucket.tokens = Math.max(0, this.rateBucket.tokens - 1);
     }
 
-    getModel(modelName, isJson = false, { maxOutputTokens } = {}) {
+    /**
+     * Model for short one-shot calls (router, critic, skill narration, JSON
+     * tasks). Thinking is off by default on Gemini 2.5: its thinking tokens
+     * count against maxOutputTokens, and on these short formatting tasks it
+     * used ~95% of the budget and truncated the visible output (measured by
+     * tests/eval). Pass thinkingBudget > 0 to opt back in.
+     */
+    getModel(modelName, isJson = false, { maxOutputTokens, thinkingBudget = 0 } = {}) {
         if (!this.genAI) return null;
 
-        const config = {
-            model: modelName,
-            generationConfig: isJson ? {
-                maxOutputTokens: maxOutputTokens || 800,
-                responseMimeType: 'application/json'
-            } : {
-                maxOutputTokens: maxOutputTokens || 1500,
-                temperature: 0.7,
-            }
+        const generationConfig = isJson ? {
+            maxOutputTokens: maxOutputTokens || 800,
+            responseMimeType: 'application/json'
+        } : {
+            maxOutputTokens: maxOutputTokens || 1500,
+            temperature: 0.7,
         };
+        // Only 2.5-series models accept thinkingConfig; older models reject it.
+        if (/^gemini-2\.5/.test(modelName)) {
+            generationConfig.thinkingConfig = { thinkingBudget };
+        }
 
-        return this.genAI.getGenerativeModel(config);
+        return this.genAI.getGenerativeModel({ model: modelName, generationConfig });
     }
 
     getModelWithTools(modelName, { tools, systemInstruction, maxOutputTokens = 1500, temperature = 0.4 } = {}) {

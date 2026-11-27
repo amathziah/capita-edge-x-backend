@@ -181,7 +181,7 @@ Every tool returns `{ data, meta }`. `_runTool` wraps it as `{ok, data, meta}` o
 | get_overdue_invoices | readModel.getOverdueReceivables | ai_domain_invoices | ageing buckets 0–30/31–60/60+; list in `overdueInvoices` |
 | get_cash_flow_trend | payments+expenses workspaces | – | period parsed from `context.query`; older periods are "unavailable" |
 | get_profitability_analysis | snapshot | – | **always `profitAvailable:false`** (no ledger) |
-| get_customer_payment_history(customerId) | resolveCustomer → payments ⋈ invoices | ai_domain_customers | latest 20, with `daysLate` per payment |
+| get_customer_payment_history(customerId) | resolveCustomer → payments ⋈ invoices + the customer's invoices | ai_domain_customers | latest 20, with `daysLate` per payment; also `openInvoices` (status, balanceDue, daysOverdue) and `outstandingBalance` |
 | get_expense_category_breakdown | expense workspace | ai_domain_expenses | `categories` = **this month** |
 | get_upcoming_deadlines | compliance `upcomingTasks` | ai_domain_compliance | uncapped |
 | get_business_metrics_summary | snapshot+payments+invoices | – | `invoiceCollectionRatePercent` = paid ÷ issued (non-draft) invoices |
@@ -221,7 +221,7 @@ Contract (`skillRegistry`): `{ id, label, trigger, domain, destructive, plan(ctx
 
 ## 8. Structured JSON tasks (`core/structuredTask.service.js`)
 
-These don't use the orchestrator. They are one-shot JSON-mode calls (`getModel(name, true)`, which sets `maxOutputTokens 800` and `responseMimeType: application/json`). Each walks the fallback chain and goes through **validator → sanitise → cache**.
+These don't use the orchestrator. They are one-shot JSON-mode calls (`getModel(name, true)`, which sets `maxOutputTokens 800` and `responseMimeType: application/json`). `getModel` turns Gemini 2.5 thinking off by default (`thinkingBudget: 0`), because thinking tokens count against `maxOutputTokens` and truncated these short outputs. Each walks the fallback chain and goes through **validator → sanitise → cache**.
 
 | Method | Route | Validator | Cache |
 |---|---|---|---|
@@ -343,6 +343,14 @@ DB objects used: tables `ai_requests, ai_conversations, ai_chat_messages, ai_ses
 17. Awaited `plan` trace → fire-and-forget.
 18. Dead code removed (complexity router, sanitiseHistory, session persistence helpers, cache invalidate/preload/cleanup, guided-choice builder, unused read-model methods, ai.service wrappers including `openCircuit`, which called a nonexistent method, pdfService import). The frontend New Chat crash (calls to undefined `setCanvas*`) is also fixed.
 
+**Fixed by the eval (2026-11-28, `tests/eval/`)**
+19. Off-topic requests (a poem) were answered → router `unsupported` covers off-topic; system prompt SCOPE section.
+20. Over-refusal of finance definitions ("What is GST?") → grounding rule scoped to this business's data; definitions explicitly allowed.
+21. False premises not corrected → `get_customer_payment_history` returns open invoices; premise-check rule in the prompt.
+22. Skill LLM output truncated and shown mid-sentence (2.5-flash thinking used ~95% of the budget) → `_llmCall` rejects `finishReason: MAX_TOKENS` (retry larger, then deterministic fallback); `getModel` disables thinking for short calls; cash skill budget 700 → 1500.
+23. Draft invoices counted as receivables → explicit rule.
+24. History requests answered with averages only → list individual records first.
+
 **Remaining / not addressed**
 - Read models still load **all** rows per org once per request. A large org needs SQL aggregates or materialized views.
 - Rate bucket, caches and sessions are per process. Horizontal scaling needs Redis-backed equivalents.
@@ -350,7 +358,9 @@ DB objects used: tables `ai_requests, ai_conversations, ai_chat_messages, ai_ses
 - `predict_cash_shortfall` stays a stub until the schema records a verified cash balance.
 - With no `conversationId`, the model still trusts client-sent history (it only affects the caller's own answer).
 - The frontend ignores `status` events (could show progress).
-- No automated tests in the repo (`npm test` is a placeholder). Behaviour was verified with stubbed scripts outside the repo.
+- Eval harness in `tests/eval/` (see its README): 37 golden cases run the real agent against an in-memory fixture. Baseline 71/74 over 2 runs. Open flaky cases: follow-ups answered without a tool lookup, unknown-customer wording, and an occasional router misroute to month_end_close.
+- `gemini-2.0-flash` (last in `MODEL_FALLBACK_CHAIN`) now returns 404 (retired by Google), so the chain effectively has two models.
+- The critic over-flags (about 10 false alarms per 57 runs in the eval) and has hallucinated a claim once. It only flags, so the cost is tokens.
 
 ## 15. How to extend
 

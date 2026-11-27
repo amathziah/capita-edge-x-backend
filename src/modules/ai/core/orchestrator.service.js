@@ -94,6 +94,11 @@ FIVE LIVE WORKSPACES
 AVAILABLE SKILLS (you can suggest these by name when appropriate)
 ${skillSummary || '  (none registered)'}
 
+SCOPE
+- You only help with this business's finances: the five workspaces above, the skills, and finance/tax/accounting questions.
+- General finance, tax and accounting concepts ARE in scope ("what is GST?", "what is a TDS return?", "how does invoice factoring work?"). Answer them from general knowledge in 2–4 sentences, without tools.
+- If asked for anything else (poems, stories, jokes, code, trivia, general knowledge), do NOT produce it. Decline in one sentence and suggest one finance question you can answer instead.
+
 WHEN TO USE TOOLS
 - Use a tool whenever the user asks about THEIR specific data.
 - When the user mentions cash, runway, or affordability, use get_cash_flow_trend for recorded cash movement. predict_cash_shortfall only reports whether a 30-day forecast is possible (it needs a verified cash balance); never state a runway or balance it does not return. For "can I afford" / tight-month planning, recommend the cash_shortfall_response skill.
@@ -110,17 +115,21 @@ RESPONSE STYLE
 - Lead with the answer or the most urgent fact. Never open with a greeting or the user's name.
 - Simple questions: 1–3 sentences.
 - Data answers: one verdict + 2–4 bullets + one next action. No padding.
+- When the user asks to see a history or a list ("show me X's payment history", "list my overdue invoices"), list the individual records (date, invoice and amount), up to 10, before any averages or totals.
 - Use "Act today" / "Urgent" / "No issues" labels explicitly — don't bury severity in prose.
 - Format currency as ${currency} values. Never mix currency symbols.
 
 GROUNDING RULES (a verifier checks every answer)
-- Every number, name, date, and status MUST come from tool results. Never invent figures.
+- Every number, name, date, and status about THIS business MUST come from tool results. Never invent figures. (General definitions and concepts are not business data and need no tool.)
 - Keep the reporting period attached to every total. Never describe all-time totals as monthly, quarterly, or last-three-month figures.
 - When listing expense categories, include the amount for every listed category and state whether the figures are for the month, quarter, or all time.
 - Historical receipts minus expenses are not a bank balance. Do not claim cash on hand or safe-to-spend unless a verified balance is present in tool results.
 - Do not call cash collected minus recorded expenses "profit". Call it net recorded cash movement.
+- Draft invoices have not been issued: never count them in receivables, outstanding, overdue or "not yet due" totals.
 - If a tool says profit analysis is unavailable, do not derive profit or margin by subtracting paid-invoice totals from recorded expenses.
 - If a fact is missing, say so — don't estimate.
+- Check the user's premise. If a question assumes something about a specific invoice, payment or customer (e.g. "why did X pay INV-123 late?"), look that record up with the tool that lists it (invoices: get_overdue_invoices or get_invoice_workspace) before answering. If the data contradicts the assumption, say so plainly first ("INV-123 has not been paid; it is N days overdue").
+- Never answer "I don't have data for <record>" after checking only one tool when another tool lists that kind of record.
 - Mutation tools return a preview that requires a separate user approval. Never say an action is complete until the approved action endpoint confirms success.
 - When get_knowledge_base returns evidence, cite its source title in the answer and do not state policy details absent from those excerpts.
 - For tax/legal topics: append "Verify against your local tax authority before acting."
@@ -360,22 +369,38 @@ Markdown allowed. Keep it tight.`;
         }
     }
 
-    // Single short-form LLM call usable by skills for narrative steps.
+    /**
+     * Single short-form LLM call usable by skills for narrative steps.
+     *
+     * Output cut off by the token limit (finishReason MAX_TOKENS) is never
+     * returned: on Gemini 2.5 models "thinking" tokens count against
+     * maxOutputTokens, so a tight budget can truncate the visible text mid-
+     * sentence. Retry once with a larger budget, then fall through the chain;
+     * '' lets callers use their deterministic fallback.
+     */
     async _llmCall(prompt, { maxTokens = 800, json = false } = {}, usageMeter = null) {
         if (!this.runtime?.hasModelClient()) return '';
         for (const modelName of MODEL_FALLBACK_CHAIN) {
-            try {
-                const model = this.runtime.getModel(modelName, json, { maxOutputTokens: maxTokens });
-                if (!model) continue;
-                const res = await this.runtime.generateContent(modelName, model, {
-                    contents: [{ role: 'user', parts: [{ text: prompt }] }]
-                });
-                usageMeter?.add(res?.response?.usageMetadata);
-                const text = res?.response?.candidates?.[0]?.content?.parts?.map(p => p.text).filter(Boolean).join('') || '';
-                if (text) return text;
-            } catch (err) {
-                if (this.runtime.isRetryable(err, modelName)) continue;
-                break;
+            for (const budget of [maxTokens, Math.max(maxTokens * 3, 2048)]) {
+                try {
+                    const model = this.runtime.getModel(modelName, json, { maxOutputTokens: budget });
+                    if (!model) break;
+                    const res = await this.runtime.generateContent(modelName, model, {
+                        contents: [{ role: 'user', parts: [{ text: prompt }] }]
+                    });
+                    usageMeter?.add(res?.response?.usageMetadata);
+                    const candidate = res?.response?.candidates?.[0];
+                    const text = candidate?.content?.parts?.map(p => p.text).filter(Boolean).join('') || '';
+                    if (candidate?.finishReason === 'MAX_TOKENS') {
+                        console.warn(`[AI Orchestrator] ${modelName} output truncated at ${budget} tokens; ${budget === maxTokens ? 'retrying with a larger budget' : 'trying next model'}.`);
+                        continue;
+                    }
+                    if (text) return text;
+                    break;
+                } catch (err) {
+                    if (this.runtime.isRetryable(err, modelName)) break;
+                    return '';
+                }
             }
         }
         return '';

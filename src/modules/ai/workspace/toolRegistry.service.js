@@ -4,6 +4,7 @@ import aiSemanticSearchService from '../search/semantic.service.js';
 import aiActionExecutorService from '../actions/executor.service.js';
 import { toDecimal } from '../../../core/lib/financialMath.js';
 import { escapeLikePattern } from '../actions/executor.service.js';
+import { getDaysOverdue, getInvoiceAmounts, resolveInvoiceStatus } from '../../invoices/invoiceStatus.service.js';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PATTERN_LOOKBACK_DAYS = 365;
@@ -98,7 +99,7 @@ const TOOL_DEFINITIONS = {
     get_customer_payment_history: {
         id: 'get_customer_payment_history',
         label: 'Customer Payment History',
-        description: 'Retrieves payment history for a specific customer including payment timing and patterns. Use when asking about a specific customer\'s payment behavior.',
+        description: 'Retrieves payment history for a specific customer (payment timing and patterns) plus their unpaid and overdue invoices. Use when asking about a specific customer\'s payments, a specific invoice of theirs, or whether they still owe money.',
         uiComponent: 'ai_domain_customers',
         category: 'customers'
     },
@@ -581,6 +582,26 @@ class AIToolRegistryService {
         const totalPaid = payments.reduce((sum, p) => sum.plus(p.amount || 0), toDecimal(0));
         const lateness = payments.map(p => this._daysLate(p)).filter(d => d !== null);
 
+        // Unpaid invoices answer "does X still owe me?" and correct false
+        // premises like "why did X pay INV-123 late?" when INV-123 is unpaid.
+        const { data: customerInvoices, error: invoiceError } = await supabase
+            .from('invoices')
+            .select('*')
+            .eq('organization_id', organizationId)
+            .eq('customer_id', customer.id);
+        if (invoiceError) throw invoiceError;
+        const openInvoices = (customerInvoices || [])
+            .map((invoice) => ({ invoice, status: resolveInvoiceStatus(invoice) }))
+            .filter(({ status }) => ['sent', 'partially_paid', 'overdue'].includes(status))
+            .map(({ invoice, status }) => ({
+                invoiceNumber: invoice.invoiceNumber,
+                status,
+                balanceDue: getInvoiceAmounts(invoice).balanceDue,
+                dueDate: invoice.dueDate || invoice.due_date || null,
+                daysOverdue: getDaysOverdue(invoice)
+            }))
+            .sort((a, b) => b.daysOverdue - a.daysOverdue);
+
         return {
             data: {
                 customerResolved: true,
@@ -597,7 +618,9 @@ class AIToolRegistryService {
                 totalPaid: totalPaid.toDecimalPlaces(2).toNumber(),
                 paymentCount: payments.length,
                 averagePayment: payments.length ? totalPaid.div(payments.length).toDecimalPlaces(2).toNumber() : 0,
-                avgDaysLate: lateness.length ? Math.round(lateness.reduce((s, d) => s + d, 0) / lateness.length) : null
+                avgDaysLate: lateness.length ? Math.round(lateness.reduce((s, d) => s + d, 0) / lateness.length) : null,
+                openInvoices,
+                outstandingBalance: openInvoices.reduce((sum, i) => sum.plus(i.balanceDue), toDecimal(0)).toNumber()
             },
             meta: {
                 source: 'payments+invoices',

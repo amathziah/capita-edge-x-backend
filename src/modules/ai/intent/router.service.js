@@ -50,10 +50,10 @@ Query: ${JSON.stringify(query)}
 
 Decide:
 1. intent — one of:
-   - "conversational" : greeting, "what can you do", general chit-chat, definitional ("what is GST")
+   - "conversational" : greeting, thanks, "what can you do", or a finance/tax/accounting definition ("what is GST", "what is a TDS return")
    - "data_question" : tasks involving single actions like creating an invoice, drafting a customer, or asking about data. This uses function calling.
    - "skill_invocation" : matches a skill trigger above (complex multi-step workflows like "chasing overdue payments" or "closing the month").
-   - "unsupported" : finance-adjacent but outside the five domains
+   - "unsupported" : anything unrelated to running this business's finances (poems, stories, jokes, coding, trivia, general knowledge, other topics), or finance-adjacent but outside the five domains
 2. domain — one of [invoices, payments, expenses, compliance, customers] or null
 3. suggestedSkill — exact skill id from the list above, or null
 4. confidence — 0.0–1.0

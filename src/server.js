@@ -26,6 +26,7 @@ import systemRoutes from './modules/system/system.route.js';
 import reportRoutes from './modules/reports/report.route.js';
 import productsRoutes from './modules/products/products.route.js';
 import integrationRoutes from './modules/integrations/integration.route.js';
+import { isQuotaEnforced } from './modules/ai/infra/budget.service.js';
 
 // Load environment variables
 dotenv.config();
@@ -156,8 +157,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
         app.listen(PORT, () => {
             console.log(`✅ Backend server running on http://localhost:${PORT}`);
             console.log(`📊 Environment: ${process.env.NODE_ENV || 'development'}`);
-            if (String(process.env.AI_QUOTA_ENFORCED ?? 'true').trim().toLowerCase() === 'false') {
-                console.warn('⚠️  AI monthly quota is OFF (AI_QUOTA_ENFORCED=false): all orgs have unlimited AI queries.');
+            if (!isQuotaEnforced()) {
+                console.warn('⚠️  AI monthly quota is OFF: all orgs have unlimited AI queries. Set AI_QUOTA_ENFORCED=true to enforce plan limits.');
             }
         });
     };

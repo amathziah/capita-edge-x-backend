@@ -12,12 +12,12 @@ const periodForNow = () => {
     };
 };
 
-// Set AI_QUOTA_ENFORCED=false to lift the monthly query cap for every org
-// (e.g. while testing agent behaviour). Any other value, or unset, enforces it.
-// When lifted, nothing is reserved or counted, so turning it back on resumes
-// from the counts recorded before it was switched off.
+// Monthly AI query cap is OFF by default (project is in open research/demo
+// use). Set AI_QUOTA_ENFORCED=true to enforce plan limits. While off, nothing
+// is reserved or counted, so turning it on resumes from the counts recorded
+// before it was switched off.
 export const isQuotaEnforced = () =>
-    String(process.env.AI_QUOTA_ENFORCED ?? 'true').trim().toLowerCase() !== 'false';
+    String(process.env.AI_QUOTA_ENFORCED ?? '').trim().toLowerCase() === 'true';
 
 class AIBudgetService {
     monthlyLimit(tier) {

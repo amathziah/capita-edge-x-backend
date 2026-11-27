@@ -156,6 +156,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
         app.listen(PORT, () => {
             console.log(`✅ Backend server running on http://localhost:${PORT}`);
             console.log(`📊 Environment: ${process.env.NODE_ENV || 'development'}`);
+            if (String(process.env.AI_QUOTA_ENFORCED ?? 'true').trim().toLowerCase() === 'false') {
+                console.warn('⚠️  AI monthly quota is OFF (AI_QUOTA_ENFORCED=false): all orgs have unlimited AI queries.');
+            }
         });
     };
     

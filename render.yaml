@@ -17,6 +17,8 @@ services:
         value: ./uploads
       - key: MOCK_EMAIL
         value: "true" # Set to "false" when you configure real SMTP details
+      - key: AI_QUOTA_ENFORCED
+        value: "false" # Monthly AI query cap lifted for testing. Set to "true" to enforce plan limits.
 
       # Environment variables that Render will prompt you for via the Dashboard:
       - key: APP_URL

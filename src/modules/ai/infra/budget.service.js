@@ -12,7 +12,18 @@ const periodForNow = () => {
     };
 };
 
+// Set AI_QUOTA_ENFORCED=false to lift the monthly query cap for every org
+// (e.g. while testing agent behaviour). Any other value, or unset, enforces it.
+// When lifted, nothing is reserved or counted, so turning it back on resumes
+// from the counts recorded before it was switched off.
+export const isQuotaEnforced = () =>
+    String(process.env.AI_QUOTA_ENFORCED ?? 'true').trim().toLowerCase() !== 'false';
+
 class AIBudgetService {
+    monthlyLimit(tier) {
+        return isQuotaEnforced() ? getTierConfig(tier).ai.queriesPerMonth : Infinity;
+    }
+
     normalizeTierKey(key) {
         if (key === 'pro') return 'solo_pro';
         return !key || key === 'free' ? 'starter' : key;
@@ -39,7 +50,7 @@ class AIBudgetService {
 
     async checkPlanBudget(orgId) {
         const tier = await this.getOrganizationTier(orgId);
-        const limit = getTierConfig(tier).ai.queriesPerMonth;
+        const limit = this.monthlyLimit(tier);
         const { start } = periodForNow();
         const used = limit === Infinity ? 0 : await this._getDatabaseUsage(orgId, start);
         // Requests reserve their slot before entering the orchestrator.
@@ -48,9 +59,11 @@ class AIBudgetService {
 
     async reserveQuery(orgId) {
         const tier = await this.getOrganizationTier(orgId);
-        const limit = getTierConfig(tier).ai.queriesPerMonth;
+        const limit = this.monthlyLimit(tier);
         const period = periodForNow();
-        if (limit === Infinity) return { allowed: true, limit, used: 0, tier, source: 'unlimited_plan' };
+        if (limit === Infinity) {
+            return { allowed: true, limit, used: 0, tier, source: isQuotaEnforced() ? 'unlimited_plan' : 'quota_disabled' };
+        }
 
         const key = `ai:quota:month:${orgId}:${period.start}`;
         if ((await redisService.get(key)) === null) {
@@ -122,7 +135,7 @@ class AIBudgetService {
 
     async getBudgetStatus(userId, orgId) {
         const tier = await this.getOrganizationTier(orgId);
-        const limit = getTierConfig(tier).ai.queriesPerMonth;
+        const limit = this.monthlyLimit(tier);
         if (limit === Infinity) {
             return { userUsed: 0, userMax: Infinity, userRemaining: Infinity, tier, isExhausted: false };
         }

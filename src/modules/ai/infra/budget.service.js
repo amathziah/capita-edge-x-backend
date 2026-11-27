@@ -98,6 +98,28 @@ class AIBudgetService {
         };
     }
 
+    /**
+     * Refund one reserved slot. Called when a request fails after reserveQuery
+     * succeeded, so outages and server errors do not burn the customer's quota.
+     * Best effort: a failed refund is logged, never thrown.
+     */
+    async releaseQuery(orgId, reservation = {}) {
+        if (!reservation?.allowed || reservation.limit === Infinity) return;
+        const period = periodForNow();
+        try {
+            if (reservation.source === 'redis') {
+                await redisService.decrementStrict(`ai:quota:month:${orgId}:${period.start}`);
+            }
+            const { error } = await supabase.rpc('release_ai_quota', {
+                p_organization_id: orgId,
+                p_period_start: period.start
+            });
+            if (error) throw error;
+        } catch (error) {
+            console.warn('[AI Budget] quota release failed:', error?.message || error);
+        }
+    }
+
     async getBudgetStatus(userId, orgId) {
         const tier = await this.getOrganizationTier(orgId);
         const limit = getTierConfig(tier).ai.queriesPerMonth;

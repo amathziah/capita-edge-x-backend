@@ -2,14 +2,22 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 import circuitBreakerService from '../../../core/services/circuitBreaker.service.js';
 import { MODEL_FALLBACK_CHAIN } from '../infra/modelRouter.service.js';
 
+// Error code for the in-process token bucket. It is deliberately NOT retryable:
+// every model shares the same bucket, so falling through the chain would just
+// fail again on each model.
+export const LOCAL_RATE_LIMIT_CODE = 'ELOCALRATE';
+
 class AIRuntimeService {
     constructor({ apiKey } = {}) {
         this.apiKey = apiKey;
         this.pendingRequests = new Map();
+        this.reportedConfigErrors = new Set();
+        // Per-process bucket. One chat turn can spend several tokens (router,
+        // tool turns, critic), so capacity is sized for ~15 chats/minute.
         this.rateBucket = {
-            tokens: 60,
-            maxTokens: 60,
-            refillRate: 15,
+            tokens: 120,
+            maxTokens: 120,
+            refillRate: 60,
             lastRefill: Date.now(),
         };
 
@@ -41,16 +49,16 @@ class AIRuntimeService {
         this.rateBucket.tokens = Math.max(0, this.rateBucket.tokens - 1);
     }
 
-    getModel(modelName, isJson = false) {
+    getModel(modelName, isJson = false, { maxOutputTokens } = {}) {
         if (!this.genAI) return null;
 
         const config = {
             model: modelName,
             generationConfig: isJson ? {
-                maxOutputTokens: 800,
+                maxOutputTokens: maxOutputTokens || 800,
                 responseMimeType: 'application/json'
             } : {
-                maxOutputTokens: 1500,
+                maxOutputTokens: maxOutputTokens || 1500,
                 temperature: 0.7,
             }
         };
@@ -72,41 +80,35 @@ class AIRuntimeService {
         });
     }
 
-    sanitiseHistory(history = []) {
-        const filtered = history.filter(h => {
-            const text = h?.parts?.[0]?.text || '';
-            return text.trim().length > 0;
-        });
-
-        const valid = [];
-        let expectedRole = 'user';
-        for (const h of filtered) {
-            if (h.role === expectedRole) {
-                valid.push(h);
-                expectedRole = expectedRole === 'user' ? 'model' : 'user';
-            }
-        }
-
-        if (valid.length > 0 && valid[valid.length - 1].role === 'user') {
-            valid.pop();
-        }
-
-        return valid;
-    }
-
     isCircuitOpen() {
         return MODEL_FALLBACK_CHAIN.every(model => circuitBreakerService.isOpen(`gemini:${model}`));
     }
 
-    async generateContent(modelName, model, request) {
+    _takeToken() {
         if (!this.canMakeRequest()) {
-            const error = new Error('AI model rate limit is full; retry after the next token refill.');
+            const error = new Error('AI is handling too many requests right now. Please retry in a few seconds.');
             error.status = 429;
+            error.code = LOCAL_RATE_LIMIT_CODE;
             throw error;
         }
         this.consumeToken();
+    }
+
+    async generateContent(modelName, model, request) {
+        this._takeToken();
         return circuitBreakerService.fire(`gemini:${modelName}`, {
             fn: () => model.generateContent(request)
+        });
+    }
+
+    /**
+     * Streaming variant. The breaker guards opening the stream; chunk-level
+     * failures surface to the caller while iterating `result.stream`.
+     */
+    async generateContentStream(modelName, model, request) {
+        this._takeToken();
+        return circuitBreakerService.fire(`gemini:${modelName}`, {
+            fn: () => model.generateContentStream(request)
         });
     }
 
@@ -128,8 +130,10 @@ class AIRuntimeService {
         return promise;
     }
 
-    isRetryable(error) {
+    isRetryable(error, modelName = null) {
         if (!error) return false;
+        if (error.code === LOCAL_RATE_LIMIT_CODE) return false;
+
         const msg = error.message?.toLowerCase() || '';
         const status = error.status || error.statusCode || 0;
 
@@ -141,12 +145,22 @@ class AIRuntimeService {
             msg.includes('service unavailable') || msg.includes('high demand') ||
             msg.includes('temporarily unavailable')
         );
+        if (isTransient) return true;
 
-        const isConfigError = (
-            status === 404 || msg.includes('not found') || msg.includes('not supported')
-        );
+        // A model that is missing or retired should not take the product down,
+        // so fall through to the next model, but report it loudly (once per
+        // model) because it is a configuration error, not load.
+        const isModelConfigError = status === 404 || (msg.includes('models/') && (msg.includes('not found') || msg.includes('not supported')));
+        if (isModelConfigError) {
+            const key = modelName || msg.slice(0, 80);
+            if (!this.reportedConfigErrors.has(key)) {
+                this.reportedConfigErrors.add(key);
+                console.error(`[AI Runtime] Model configuration error${modelName ? ` for ${modelName}` : ''}: ${error.message}. Falling back to next model — fix MODEL_FALLBACK_CHAIN.`);
+            }
+            return true;
+        }
 
-        return isTransient || isConfigError;
+        return false;
     }
 }
 

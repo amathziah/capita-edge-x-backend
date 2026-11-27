@@ -1,7 +1,42 @@
 import { supabase } from '../../../core/database/supabase.js';
 import emailService from '../../../core/services/email.service.js';
-import pdfService from '../../invoices/pdf.service.js';
 import { toDecimal } from '../../../core/lib/financialMath.js';
+import { getDaysOverdue, isCollectibleInvoice, resolveInvoiceStatus } from '../../invoices/invoiceStatus.service.js';
+
+// Actions that change data or contact a customer. They must be previewed by
+// the agent and explicitly approved by the user before `execute` runs them.
+export const APPROVAL_REQUIRED_ACTIONS = Object.freeze(['create_customer', 'create_invoice_draft', 'send_reminder']);
+
+/** Escape LIKE/ILIKE wildcards so user-supplied names match literally. */
+export const escapeLikePattern = (value = '') => String(value).replace(/[\\%_]/g, (ch) => `\\${ch}`);
+
+export const escapeHtml = (value = '') => String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+/**
+ * Find exactly one customer by (partial) name. Exact case-insensitive matches
+ * win; otherwise a single partial match is accepted. Multiple candidates are
+ * reported instead of silently picking one or failing as "not found".
+ */
+export async function findCustomerByName(organizationId, name, columns = 'id, name, email') {
+    const { data, error } = await supabase
+        .from('customers')
+        .select(columns)
+        .eq('organization_id', organizationId)
+        .ilike('name', `%${escapeLikePattern(name)}%`)
+        .limit(5);
+    if (error) throw error;
+    const matches = data || [];
+    const exact = matches.filter(c => String(c.name || '').toLowerCase() === String(name).trim().toLowerCase());
+    if (exact.length === 1) return { customer: exact[0] };
+    if (matches.length === 1) return { customer: matches[0] };
+    if (matches.length === 0) return { customer: null };
+    return { customer: null, ambiguous: matches.map(c => c.name) };
+}
 
 class AIActionExecutorService {
     prepareAction(type, data = {}) {
@@ -18,8 +53,7 @@ class AIActionExecutorService {
     }
 
     async execute(action = {}, context = {}) {
-        if (['create_customer', 'create_invoice_draft', 'send_reminder'].includes(action.type)
-            && context.approvalConfirmed !== true) {
+        if (APPROVAL_REQUIRED_ACTIONS.includes(action.type) && context.approvalConfirmed !== true) {
             throw new Error('User approval is required before this action can execute.');
         }
         switch (action.type) {
@@ -158,8 +192,14 @@ class AIActionExecutorService {
                  existing = data;
             }
             if (!existing && customerName) {
-                 const { data } = await supabase.from('customers').select('id, name, email').eq('organization_id', context.organizationId).ilike('name', `%${customerName}%`).maybeSingle();
-                 existing = data;
+                const match = await findCustomerByName(context.organizationId, customerName);
+                if (match.ambiguous) {
+                    return {
+                        status: 'error',
+                        message: `Several customers match "${customerName}" (${match.ambiguous.join(', ')}). Please pick one by its full name or email.`
+                    };
+                }
+                existing = match.customer;
             }
             
             if (existing) {
@@ -269,12 +309,13 @@ class AIActionExecutorService {
 
         // Edge case 2: Check if customer exists
         if (customerName) {
-            const { data: customer } = await supabase
-                .from('customers')
-                .select('id, name')
-                .eq('organization_id', context.organizationId)
-                .ilike('name', `%${customerName}%`)
-                .maybeSingle();
+            const { customer, ambiguous } = await findCustomerByName(context.organizationId, customerName, 'id, name');
+            if (ambiguous) {
+                return {
+                    status: 'error',
+                    message: `Several customers match "${customerName}" (${ambiguous.join(', ')}). Please give the full customer name or the invoice number.`
+                };
+            }
 
             if (!customer) {
                 return {
@@ -285,47 +326,50 @@ class AIActionExecutorService {
             customerId = customer.id;
         }
 
-        // Edge case 3: Check if invoice exists and is actually overdue (if we can verify)
+        // Find the invoice. Status is resolved from amounts and due date (the
+        // stored status column holds canonical values like 'sent', never
+        // 'overdue'), so filter in code rather than in the query.
         let invoiceQuery = supabase
             .from('invoices')
-            .select('id, invoiceNumber, status, dueDate')
+            .select('*')
             .eq('organization_id', context.organizationId);
-
         if (invoiceNumber) {
-            invoiceQuery = invoiceQuery.eq('invoiceNumber', invoiceNumber);
-        } else if (customerId) {
-            invoiceQuery = invoiceQuery.eq('customer_id', customerId).eq('status', 'overdue');
+            invoiceQuery = invoiceQuery.eq('invoiceNumber', invoiceNumber).limit(1);
+        } else {
+            invoiceQuery = invoiceQuery.eq('customer_id', customerId).limit(200);
         }
+        const { data: candidates, error } = await invoiceQuery;
 
-        const { data: invoices, error } = await invoiceQuery.limit(1);
-
-        if (error || !invoices || invoices.length === 0) {
+        if (error || !candidates || candidates.length === 0) {
             return {
                 status: 'error',
-                message: `I couldn't find any overdue invoices for ${customerName || invoiceNumber}. Please verify the name or invoice number.`
+                message: `I couldn't find any invoices for ${customerName || invoiceNumber}. Please verify the name or invoice number.`
             };
         }
 
-        const invoice = invoices[0];
-        
-        // Edge case 4: If an invoice was found by number, verify it's actually overdue/unpaid
-        if (['paid', 'draft', 'cancelled'].includes(invoice.status)) {
+        const collectible = candidates
+            .filter(isCollectibleInvoice)
+            .sort((a, b) => getDaysOverdue(b) - getDaysOverdue(a));
+        if (collectible.length === 0) {
+            const status = resolveInvoiceStatus(candidates[0]);
             return {
                 status: 'error',
-                message: `Invoice ${invoice.invoiceNumber} is currently marked as ${invoice.status}. I can only send reminders for unpaid or overdue invoices.`
+                message: invoiceNumber
+                    ? `Invoice ${invoiceNumber} is currently ${status}. I can only send reminders for unpaid or overdue invoices.`
+                    : `${customerName} has no unpaid invoices to remind them about.`
             };
         }
+        const invoice = collectible[0];
 
         // Use our EmailService which automatically checks for Google OAuth integration
         try {
-            // Need buyer email from invoice. We only selected 'id, invoiceNumber, status, dueDate'
-            // Let's refetch with buyer info.
-            const { data: fullInvoice } = await supabase
-                .from('invoices')
-                .select('*, buyer')
-                .eq('id', invoice.id)
-                .single();
-                
+            const { data: orgConfig } = await supabase
+                .from('organization_configs')
+                .select('business_name')
+                .eq('organization_id', context.organizationId)
+                .maybeSingle();
+            const fullInvoice = invoice;
+
             const recipientEmail = fullInvoice?.buyer?.email;
             
             if (!recipientEmail) {
@@ -337,7 +381,7 @@ class AIActionExecutorService {
             
             await emailService.sendPaymentReminder(fullInvoice, recipientEmail, {
                 organizationId: context.organizationId,
-                businessName: 'Your Business' // Can be fetched from org later
+                businessName: orgConfig?.business_name || 'Your Business'
             });
             
             return {

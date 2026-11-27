@@ -78,5 +78,13 @@ export const deleteChatHistory = async (req, res) => {
         .eq('user_id', req.user.id);
 
     if (error) throw error;
+
+    const { error: conversationError } = await supabase
+        .from('ai_conversations')
+        .delete()
+        .eq('organization_id', req.user.organizationId)
+        .eq('user_id', req.user.id);
+    if (conversationError) throw conversationError;
+
     res.json({ success: true });
 };

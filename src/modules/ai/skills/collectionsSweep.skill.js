@@ -31,7 +31,9 @@ async function plan(context = {}) {
             { id: 'gather_patterns', kind: 'tool', label: 'Score each customer\'s payment reliability', tool: 'get_payment_patterns', args: {}, dependsOn: ['gather_overdue'], status: 'pending' },
             { id: 'draft_followups', kind: 'llm', label: 'Draft a personalised follow-up per customer', dependsOn: ['gather_overdue', 'gather_patterns'], status: 'pending' },
             { id: 'approval_gate', kind: 'approval', label: 'You review each draft before send', dependsOn: ['draft_followups'], status: 'pending', approvalRequired: true },
-            { id: 'send_reminders', kind: 'mutation', label: 'Send the approved reminders', tool: 'send_reminder', dependsOn: ['approval_gate'], status: 'pending', approvalRequired: true }
+            // Executed by POST /api/ai/skills/collections_sweep/send once the
+            // user approves specific drafts (see ops.controller.sendCollectionSweep).
+            { id: 'send_reminders', kind: 'mutation', label: 'Send the approved reminders', tool: 'send_reminder', dependsOn: ['approval_gate'], status: 'pending', approvalRequired: true, executeVia: 'POST /api/ai/skills/collections_sweep/send' }
         ],
         meta: {
             createdAt: new Date().toISOString(),
@@ -136,7 +138,8 @@ function _indexPatternsByCustomer(patternsData) {
 }
 
 async function _generateDrafts(invoices, patternByCustomer, callLLM, context) {
-    if (!callLLM) return _fallbackDrafts(invoices, patternByCustomer);
+    const currency = context.currency || context.settings?.currency || '';
+    if (!callLLM) return _fallbackDrafts(invoices, currency);
 
     // Cap at 10 to keep the prompt small and the human review tractable.
     const targets = invoices.slice(0, 10).map((inv) => {
@@ -144,6 +147,7 @@ async function _generateDrafts(invoices, patternByCustomer, callLLM, context) {
         const customerName = inv?.buyer?.name || inv?.customerName || inv?.customer?.name || 'there';
         const pattern = patternByCustomer.get(customerId) || patternByCustomer.get(String(customerName).toLowerCase()) || null;
         return {
+            invoiceId: inv.id,
             invoiceNumber: inv.invoiceNumber || inv.invoice_number || inv.id,
             customerName,
             amount: inv.balanceDue ?? inv.total ?? inv.amount ?? 0,
@@ -153,7 +157,6 @@ async function _generateDrafts(invoices, patternByCustomer, callLLM, context) {
         };
     });
 
-    const currency = context.currency || context.settings?.currency || '';
     const businessName = context.businessName || context.settings?.business_name || 'us';
 
     const prompt = `Draft a short, professional follow-up message for each overdue invoice below.
@@ -175,9 +178,10 @@ Reply with ONLY a JSON array, one object per invoice, no markdown:
         const cleaned = String(text || '').trim().replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
         const match = cleaned.match(/\[[\s\S]*\]/);
         const arr = JSON.parse(match ? match[0] : cleaned);
-        if (!Array.isArray(arr)) return _fallbackDrafts(invoices, patternByCustomer);
+        if (!Array.isArray(arr)) return _fallbackDrafts(invoices, currency);
+        const byNumber = new Map(arr.filter(d => d && d.invoiceNumber).map(d => [String(d.invoiceNumber), d]));
         return targets.map((target, i) => {
-            const draft = arr[i] || {};
+            const draft = byNumber.get(String(target.invoiceNumber)) || arr[i] || {};
             return {
                 ...target,
                 // Keep all financial identifiers and amounts from the database result;
@@ -189,16 +193,17 @@ Reply with ONLY a JSON array, one object per invoice, no markdown:
                 reliability: target.reliability,
                 currency,
                 subject: String(draft.subject || `Reminder: invoice ${target.invoiceNumber}`).slice(0, 200),
-                message: String(draft.message || '').slice(0, 2000),
+                message: String(draft.message || '').slice(0, 2000)
+                    || `Hi ${target.customerName}, invoice ${target.invoiceNumber} (${currency} ${target.amount}) is ${target.daysOverdue} days overdue. Could you confirm a payment date?`,
                 id: `draft_${i}`
             };
         });
     } catch {
-        return _fallbackDrafts(invoices, patternByCustomer, currency);
+        return _fallbackDrafts(invoices, currency);
     }
 }
 
-function _fallbackDrafts(invoices, patternByCustomer, currency = '') {
+function _fallbackDrafts(invoices, currency = '') {
     return invoices.slice(0, 10).map((inv, i) => {
         const customerName = inv?.buyer?.name || inv?.customerName || 'there';
         const invoiceNumber = inv.invoiceNumber || inv.invoice_number || inv.id;
@@ -206,6 +211,7 @@ function _fallbackDrafts(invoices, patternByCustomer, currency = '') {
         const daysOverdue = inv.daysOverdue ?? _computeDaysOverdue(inv.dueDate);
         return {
             id: `draft_${i}`,
+            invoiceId: inv.id,
             invoiceNumber,
             customerName,
             amount,

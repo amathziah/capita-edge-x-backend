@@ -82,6 +82,10 @@ export const getAIUsageData = async (organizationId) => {
     return { queries: 0, tokens: 0 };
 };
 
+/**
+ * Reserve one AI query slot for this request. The returned object carries the
+ * reservation so it can be refunded with releaseAICredit if the request fails.
+ */
 export const checkAICreditLimit = async (req) => {
     let budget;
     try {
@@ -93,8 +97,124 @@ export const checkAICreditLimit = async (req) => {
     return {
         allowed: budget.allowed,
         limit: budget.limit,
-        usage: budget.used
+        usage: budget.used,
+        reservation: budget
     };
+};
+
+/** Refund a reservation made by checkAICreditLimit (best effort, never throws). */
+export const releaseAICredit = async (req, credit) => {
+    if (!credit?.allowed) return;
+    await aiService.releaseQuery(req.user.organizationId, credit.reservation);
+};
+
+/**
+ * Run `fn` against a reserved slot; refund the slot if `fn` throws so model
+ * outages and server errors do not consume the customer's quota.
+ */
+export const withAICredit = async (req, credit, fn) => {
+    try {
+        return await fn();
+    } catch (error) {
+        await releaseAICredit(req, credit);
+        throw error;
+    }
+};
+
+export const limitReachedPayload = () => ({
+    error: 'AI access unavailable',
+    is_limit_reached: true,
+    text: AI_ACCESS_EXHAUSTED_MESSAGE,
+    provider: 'system:billing_gate'
+});
+
+const MAX_CLIENT_HISTORY = 20;
+
+/**
+ * Conversation history for the model.
+ *
+ * With a conversationId the history is loaded from ai_chat_messages (scoped to
+ * this org + user), which is the source of truth and cannot be edited by the
+ * client. Without one (first turn, or a client that has not adopted
+ * conversation IDs yet) the client-sent history is accepted after shape and
+ * size normalisation; it only ever affects the caller's own answer.
+ */
+export const resolveConversationHistory = async (req, conversationId, clientHistory = []) => {
+    if (conversationId) {
+        const { data, error } = await supabase
+            .from('ai_chat_messages')
+            .select('role, content, created_at')
+            .eq('conversation_id', conversationId)
+            .eq('organization_id', req.user.organizationId)
+            .eq('user_id', req.user.id)
+            .order('created_at', { ascending: false })
+            .limit(MAX_CLIENT_HISTORY);
+        if (!error) {
+            return (data || []).reverse().map(row => ({ role: row.role === 'user' ? 'user' : 'model', content: row.content }));
+        }
+        console.warn('[AI History] load failed, falling back to client history:', error.message);
+    }
+
+    if (!Array.isArray(clientHistory)) return [];
+    return clientHistory.slice(-MAX_CLIENT_HISTORY).map((message) => {
+        if (!message || typeof message !== 'object') return null;
+        const role = message.role === 'user' ? 'user' : 'model';
+        const text = message.content ?? message.text
+            ?? (Array.isArray(message.parts) ? message.parts.map(part => (typeof part?.text === 'string' ? part.text : '')).join('') : '');
+        const content = String(text || '').slice(0, 4000);
+        return content.trim() ? { role, content } : null;
+    }).filter(Boolean);
+};
+
+/** Record token usage + INR cost for one AI response (no-op when nothing was spent). */
+export const recordAIUsage = async (req, response, { customerId = null } = {}) => {
+    const modelUsed = response?.provider?.startsWith('gemini:') || response?.provider?.startsWith('cloud:')
+        ? response.provider.split(':')[1]
+        : 'gemini-2.5-flash';
+    const { tokens, cost } = calculateAICost(response?.usage, modelUsed);
+    if (tokens <= 0 && cost <= 0) return;
+    const { error } = await supabase.from('ai_requests').insert([{
+        organization_id: req.user.organizationId,
+        user_id: req.user.id,
+        ...(customerId ? { customer_id: customerId } : {}),
+        model_name: modelUsed,
+        total_tokens: tokens,
+        cost
+    }]);
+    if (error) console.error('[AI Usage] audit insert failed:', error.message);
+};
+
+/**
+ * Persist the user/assistant exchange, creating the conversation on the first
+ * turn. Returns the conversationId (or the incoming one if saving failed).
+ */
+export const persistChatExchange = async (req, conversationId, query, response) => {
+    try {
+        let id = conversationId;
+        if (!id) {
+            const { data: conversation, error } = await supabase
+                .from('ai_conversations')
+                .insert([{
+                    organization_id: req.user.organizationId,
+                    user_id: req.user.id,
+                    title: query.length > 40 ? `${query.substring(0, 40)}...` : query
+                }])
+                .select('id')
+                .single();
+            if (error) throw error;
+            id = conversation.id;
+        }
+
+        const { error } = await supabase.from('ai_chat_messages').insert([
+            { organization_id: req.user.organizationId, user_id: req.user.id, conversation_id: id, role: 'user', content: query },
+            { organization_id: req.user.organizationId, user_id: req.user.id, conversation_id: id, role: 'model', content: response.text, data: response.data || null }
+        ]);
+        if (error) throw error;
+        return id;
+    } catch (error) {
+        console.error('Failed to save chat history:', error.message);
+        return conversationId || null;
+    }
 };
 
 export const getOrganizationSettings = async (organizationId) => {

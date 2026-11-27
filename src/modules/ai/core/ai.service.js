@@ -3,8 +3,7 @@ import { formatCurrency } from '../../../core/utils/formatting.js';
 import AIBudgetService from '../infra/budget.service.js';
 import AIRuntimeService from './runtime.service.js';
 import AIStructuredTaskService from './structuredTask.service.js';
-import circuitBreakerService from '../../../core/services/circuitBreaker.service.js';
-import aiModelRouterService, { MODEL_FALLBACK_CHAIN } from '../infra/modelRouter.service.js';
+import { MODEL_FALLBACK_CHAIN } from '../infra/modelRouter.service.js';
 import crypto from 'crypto';
 import { toDecimal } from '../../../core/lib/financialMath.js';
 
@@ -17,9 +16,9 @@ dotenv.config();
  * 1. Ordered model fallback routing (tier limits come from tierConfig.js)
  * 2. TTL-based LRU response cache
  * 3. Monthly organization quota (Redis counter with durable Postgres reservation)
- * 4. Token bucket rate limiter (prevents Gemini 429s)
- * 5. Rule-based insights (zero API calls)
- * 6. Request deduplication + circuit breaker
+ * 4. Token bucket rate limiter + circuit breaker (runtime.service.js)
+ * 5. Rule-based insights and local revenue forecast (zero API calls)
+ * 6. In-flight request deduplication
  */
 class AIService {
     constructor() {
@@ -55,10 +54,7 @@ class AIService {
 
         // Defaults/Fallback
         this.models = MODEL_FALLBACK_CHAIN;
-        this.budgetService = new AIBudgetService({
-            tierModels: this.tierModels,
-            fallbackModels: this.models
-        });
+        this.budgetService = new AIBudgetService();
         this.runtimeService = new AIRuntimeService({ apiKey });
         this.genAI = this.runtimeService.genAI;
         this.structuredTaskService = new AIStructuredTaskService({
@@ -74,9 +70,6 @@ class AIService {
             isRetryable: this.isRetryable.bind(this),
             executeWithLock: this.executeWithLock.bind(this),
         });
-
-        this.modelRouter = aiModelRouterService;
-        this.circuitBreaker = circuitBreakerService;
     }
 
     // ═══════════════════════════════════════════════════════════
@@ -125,52 +118,18 @@ class AIService {
     }
 
     // ═══════════════════════════════════════════════════════════
-    // RATE LIMITER (Token Bucket)
+    // RUNTIME + QUOTA
     // ═══════════════════════════════════════════════════════════
 
-    /**
-     * Refill tokens based on elapsed time, then check if we have capacity
-     */
     _canMakeRequest() {
         return this.runtimeService.canMakeRequest();
     }
 
-    // ═══════════════════════════════════════════════════════════
-    // DAILY BUDGET SYSTEM
-    // ═══════════════════════════════════════════════════════════
-
-    /**
-     * Get today's date string in Pacific time (Google resets RPD at midnight PT)
-     */
-    _getTodayPacific() {
-        return new Date().toLocaleDateString('en-US', { timeZone: 'America/Los_Angeles' });
-    }
-
-    /**
-     * Normalize tier key: handles both 'starter' and 'free' → canonical key
-     */
-    _normalizeTierKey(key) {
-        return this.budgetService.normalizeTierKey(key);
-    }
-
-    /**
-     * Check if the organization has exhausted their monthly plan budget.
-     * Limits are sourced from PLAN_TIERS (tierConfig.js) — single source of truth.
-     */
+    /** Non-incrementing plan check (the slot is reserved by the controller). */
     async _checkPlanBudget(orgId) {
         return this.budgetService.checkPlanBudget(orgId);
     }
 
-    /**
-     * Internal sleep helper for retries
-     */
-    _sleep(ms) {
-        return new Promise(resolve => setTimeout(resolve, ms));
-    }
-
-    /**
-     * Get remaining budget info (exposed to frontend via API)
-     */
     async getBudgetStatus(userId, orgId) {
         return this.budgetService.getBudgetStatus(userId, orgId);
     }
@@ -179,75 +138,20 @@ class AIService {
         return this.budgetService.reserveQuery(orgId);
     }
 
-    // ═══════════════════════════════════════════════════════════
-    // CORE MODEL HELPERS & TOOL REGISTRY
-    // ═══════════════════════════════════════════════════════════
+    async releaseQuery(orgId, reservation) {
+        return this.budgetService.releaseQuery(orgId, reservation);
+    }
 
     getModel(modelName, isJson = false) {
         return this.runtimeService.getModel(modelName, isJson);
-    }
-
-    parseJsonText(rawText = '') {
-        return this.structuredTaskService.parseJsonText(rawText);
-    }
-
-    buildGenericValidationError(message = 'The AI response could not be verified safely.') {
-        return this.structuredTaskService.buildGenericValidationError(message);
-    }
-
-    validateInvoiceExtractionPayload(payload = {}, sourceText = '') {
-        return this.structuredTaskService.validateInvoiceExtractionPayload(payload, sourceText);
-    }
-
-    validateAuditPayload(payload = {}, invoiceData = {}) {
-        return this.structuredTaskService.validateAuditPayload(payload, invoiceData);
-    }
-
-    validateCollectionDraftPayload(payload = {}, invoice = {}) {
-        return this.structuredTaskService.validateCollectionDraftPayload(payload, invoice);
-    }
-
-    validateCommandPayload(payload = {}) {
-        return this.structuredTaskService.validateCommandPayload(payload);
-    }
-
-    validateAgentPayload(payload = {}, contextData = {}) {
-        return this.structuredTaskService.validateAgentPayload(payload, contextData);
-    }
-
-    async safeJsonModelCall({
-        prompt,
-        cacheKey = null,
-        cacheTtl = null,
-        validator = null,
-        sanitise = null,
-        providerSuffix = 'json'
-    } = {}) {
-        return this.structuredTaskService.safeJsonModelCall({
-            prompt,
-            cacheKey,
-            cacheTtl,
-            validator,
-            sanitise,
-            providerSuffix
-        });
-    }
-
-
-    isCircuitOpen() {
-        return this.runtimeService.isCircuitOpen();
-    }
-
-    openCircuit(error) {
-        return this.runtimeService.openCircuit(error);
     }
 
     async executeWithLock(key, fn) {
         return this.runtimeService.executeWithLock(key, fn);
     }
 
-    isRetryable(error) {
-        return this.runtimeService.isRetryable(error);
+    isRetryable(error, modelName) {
+        return this.runtimeService.isRetryable(error, modelName);
     }
 
     // ═══════════════════════════════════════════════════════════

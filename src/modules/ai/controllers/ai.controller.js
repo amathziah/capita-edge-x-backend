@@ -15,6 +15,7 @@ export {
     processCommand,
     generateCollectionDraft,
     sendCollectionReminder,
+    sendCollectionSweep,
     getBudget,
     getTraces,
     getTraceById,

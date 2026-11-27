@@ -4,34 +4,57 @@ import aiTraceService from '../infra/trace.service.js';
 import aiCachingService from '../infra/cache.service.js';
 import aiSessionManagerService from '../agent/session.service.js';
 import aiService from './ai.service.js';
-import aiModelRouterService, { MODEL_FALLBACK_CHAIN } from '../infra/modelRouter.service.js';
+import { MODEL_FALLBACK_CHAIN } from '../infra/modelRouter.service.js';
 import aiIntentRouterService from '../intent/router.service.js';
 import aiSkillRegistryService from '../skills/skillRegistry.service.js';
 import aiCriticService from './critic.service.js';
+import { APPROVAL_REQUIRED_ACTIONS } from '../actions/executor.service.js';
 
 /**
  * AI Orchestrator — agentic with intent router, skills, and critic.
  *
  *   1. Intent router classifies the query (LLM, cheap).
- *   2. If skill_invocation → planner runs the skill (deterministic + LLM mix)
- *      and returns a plan with results, drafts, and approval gates surfaced
- *      to the frontend.
- *   3. Otherwise → existing Gemini tool-use loop pulls live data.
- *   4. Critic verifies the final text against tool evidence before returning.
+ *   2. skill_invocation (confident) → skill playbook (deterministic + LLM mix)
+ *      with drafts and approval gates surfaced to the frontend.
+ *      unsupported (confident) → short scoped reply, no tool loop.
+ *      otherwise → Gemini function-calling loop over live read-model tools.
+ *   3. Deterministic templates override model prose for high-risk numeric
+ *      answers (cash flow, expenses, overdue).
+ *   4. Critic verifies the final text against tool evidence (flags only).
+ *
+ * Token usage from every model call (router, each tool turn, skill LLM steps,
+ * critic) is summed into `result.usage` so cost accounting is complete.
+ *
+ * Streaming: processQueryStream emits `status` events (route, tools, verify)
+ * and `token` events for the final model turn. Tokens are suppressed when a
+ * deterministic template will replace the prose, so the user never sees text
+ * that is later swapped out. The `complete` event is always authoritative.
  */
 
 const MAX_TOOL_TURNS = 8;
+const MAX_HISTORY_MESSAGES = 10;
+const MAX_HISTORY_CHARS = 4000;
 const SUPPORTED_DOMAINS = ['invoices', 'payments', 'expenses', 'compliance', 'customers'];
 const SKILL_CONFIDENCE_THRESHOLD = 0.7;
+const UNSUPPORTED_CONFIDENCE_THRESHOLD = 0.7;
 
 const mergeUsage = (primary, secondary) => {
-    if (!secondary) return primary;
+    if (!secondary) return primary || null;
+    if (!primary) return { ...secondary };
     return {
-        promptTokenCount: (primary?.promptTokenCount || 0) + (secondary.promptTokenCount || 0),
-        candidatesTokenCount: (primary?.candidatesTokenCount || 0) + (secondary.candidatesTokenCount || 0),
-        totalTokenCount: (primary?.totalTokenCount || 0) + (secondary.totalTokenCount || 0)
+        promptTokenCount: (primary.promptTokenCount || 0) + (secondary.promptTokenCount || 0),
+        candidatesTokenCount: (primary.candidatesTokenCount || 0) + (secondary.candidatesTokenCount || 0),
+        totalTokenCount: (primary.totalTokenCount || 0) + (secondary.totalTokenCount || 0)
     };
 };
+
+/** Mutable accumulator shared by every model call in one request. */
+const createUsageMeter = () => ({
+    value: null,
+    add(usage) { this.value = mergeUsage(this.value, usage); }
+});
+
+const noopEmit = () => {};
 
 class AIOrchestratorService {
     constructor() {
@@ -73,7 +96,7 @@ ${skillSummary || '  (none registered)'}
 
 WHEN TO USE TOOLS
 - Use a tool whenever the user asks about THEIR specific data.
-- Use predict_cash_shortfall proactively when the user mentions cash, runway, affordability, or asks "how am I doing".
+- When the user mentions cash, runway, or affordability, use get_cash_flow_trend for recorded cash movement. predict_cash_shortfall only reports whether a 30-day forecast is possible (it needs a verified cash balance); never state a runway or balance it does not return. For "can I afford" / tight-month planning, recommend the cash_shortfall_response skill.
 - Use get_payment_patterns when the user asks about customers, follow-ups, or who to chase.
 - Do NOT use tools for greetings or general definitional questions ("what is GST?").
 
@@ -109,13 +132,34 @@ Markdown allowed. Keep it tight.`;
     // Helpers
     // ─────────────────────────────────────────────────────────────────────────
 
+    /**
+     * Normalise history into valid Gemini contents. Accepts the shapes the
+     * API receives: {role, content}, {role, text}, or Gemini-style
+     * {role, parts:[{text}]}. Roles are collapsed to user/model, consecutive
+     * same-role turns are merged, the conversation starts with a user turn,
+     * and a trailing user turn (an unanswered prior attempt) is dropped
+     * because the current query is appended as the next user turn.
+     */
     _historyToGeminiContents(history = []) {
-        return history
-            .filter(m => m && (m.content || m.text) && m.role)
-            .map(m => ({
-                role: m.role === 'assistant' || m.role === 'model' ? 'model' : 'user',
-                parts: [{ text: String(m.content || m.text).slice(0, 4000) }]
-            }));
+        const turns = [];
+        for (const message of (Array.isArray(history) ? history : []).slice(-MAX_HISTORY_MESSAGES * 2)) {
+            if (!message || typeof message !== 'object') continue;
+            const role = ['assistant', 'model', 'bot'].includes(message.role) ? 'model' : (message.role === 'user' ? 'user' : null);
+            if (!role) continue;
+            const raw = message.content ?? message.text
+                ?? (Array.isArray(message.parts) ? message.parts.map(part => (typeof part?.text === 'string' ? part.text : '')).join('') : '');
+            const text = String(raw || '').trim().slice(0, MAX_HISTORY_CHARS);
+            if (!text) continue;
+            const last = turns[turns.length - 1];
+            if (last && last.role === role) {
+                last.parts[0].text = `${last.parts[0].text}\n\n${text}`.slice(0, MAX_HISTORY_CHARS);
+            } else {
+                turns.push({ role, parts: [{ text }] });
+            }
+        }
+        while (turns.length && turns[0].role !== 'user') turns.shift();
+        if (turns.length && turns[turns.length - 1].role === 'user') turns.pop();
+        return turns.slice(-MAX_HISTORY_MESSAGES);
     }
 
     _extractTextFromResponse(response) {
@@ -274,10 +318,13 @@ Markdown allowed. Keep it tight.`;
         return null;
     }
 
-    async _enrichWorkspace(workspace, organizationId) {
+    async _enrichWorkspace(workspace, context) {
         if (!workspace || !SUPPORTED_DOMAINS.includes(workspace.domain)) return workspace;
         try {
-            const ws = await aiGuidedDeskService.getWorkspace(workspace.domain, organizationId, 'overview');
+            const ws = await aiGuidedDeskService.getWorkspace(workspace.domain, context.organizationId, 'overview', {
+                businessType: context.businessType,
+                read: (method, orgId) => this.toolRegistry._read(context, method, orgId)
+            });
             return {
                 component: workspace.component,
                 domain: workspace.domain,
@@ -294,60 +341,90 @@ Markdown allowed. Keep it tight.`;
         }
     }
 
+    /** Fail fast (before spending model calls) when the plan or engine is unavailable. */
+    async _assertWithinPlan(orgId) {
+        const budget = await aiService._checkPlanBudget(orgId);
+        if (!budget.allowed) {
+            const error = new Error('AI access is temporarily unavailable. Upgrade or wait for the next usage cycle.');
+            error.statusCode = 402;
+            throw error;
+        }
+        return budget;
+    }
+
+    _assertEngineAvailable() {
+        if (!this.runtime.hasModelClient() || this.runtime.isCircuitOpen() || !this.runtime.canMakeRequest()) {
+            const error = new Error('AI engine is in cooldown. Please try again in 60s.');
+            error.statusCode = 503;
+            throw error;
+        }
+    }
+
     // Single short-form LLM call usable by skills for narrative steps.
-    async _llmCall(prompt, { maxTokens = 800, temperature = 0.4, json = false } = {}) {
+    async _llmCall(prompt, { maxTokens = 800, json = false } = {}, usageMeter = null) {
         if (!this.runtime?.hasModelClient()) return '';
-        const fallbackChain = MODEL_FALLBACK_CHAIN;
-        for (const modelName of fallbackChain) {
+        for (const modelName of MODEL_FALLBACK_CHAIN) {
             try {
-                const model = this.runtime.getModel(modelName, json);
+                const model = this.runtime.getModel(modelName, json, { maxOutputTokens: maxTokens });
                 if (!model) continue;
                 const res = await this.runtime.generateContent(modelName, model, {
                     contents: [{ role: 'user', parts: [{ text: prompt }] }]
                 });
+                usageMeter?.add(res?.response?.usageMetadata);
                 const text = res?.response?.candidates?.[0]?.content?.parts?.map(p => p.text).filter(Boolean).join('') || '';
                 if (text) return text;
             } catch (err) {
-                if (this.runtime.isRetryable(err)) continue;
+                if (this.runtime.isRetryable(err, modelName)) continue;
                 break;
             }
         }
         return '';
     }
 
+    _criticSummary(verdict) {
+        return verdict.skipped
+            ? { ok: true, skipped: true, reason: verdict.reason || 'unavailable' }
+            : { ok: verdict.ok, hallucinations: verdict.hallucinations || [], confidence: verdict.confidence };
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Skill execution path
     // ─────────────────────────────────────────────────────────────────────────
 
-    async _runSkill(skillId, query, context, { traceId } = {}) {
+    async _runSkill(skillId, query, context, { traceId, usageMeter, emit = noopEmit } = {}) {
         const orgId = context.organizationId;
         const userId = context.user?.id || 'anon';
-        const skillContext = { ...context, query };
+        await this._assertWithinPlan(orgId);
+        // Skills degrade to deterministic fallbacks without a model, so an open
+        // circuit is not fatal here (unlike the tool loop).
 
+        const skillContext = { ...context, query };
         const plan = await aiSkillRegistryService.planSkill(skillId, skillContext);
+        emit({ type: 'status', stage: 'skill', skillId, label: plan.label });
 
         const runners = {
-            callTool: (toolName, args, ctx) => this._runTool(toolName, args, ctx || context, traceId),
-            callLLM: (prompt, opts) => this._llmCall(prompt, opts)
+            callTool: (toolName, args, ctx) => {
+                emit({ type: 'status', stage: 'tool', tools: [toolName] });
+                return this._runTool(toolName, args, ctx || skillContext, traceId);
+            },
+            callLLM: (prompt, opts) => this._llmCall(prompt, opts, usageMeter)
         };
 
         const skillResult = await aiSkillRegistryService.executeSkill(skillId, plan, skillContext, runners);
-
-        // Synthesise the assistant message that wraps the skill output.
         const finalText = await this._narrateSkill(query, skillResult, context);
 
-        const toolCalls = (skillResult.steps || [])
-            .filter(s => (s.kind === 'tool' || s.kind === 'mutation') && s.status === 'completed' && s.tool)
-            .map(s => ({ name: s.tool, args: s.args || {} }));
-        const toolResults = (skillResult.steps || [])
-            .filter(s => (s.kind === 'tool' || s.kind === 'mutation') && s.status === 'completed' && s.tool)
-            .map(s => ({ ok: true, data: s.result, meta: null }));
+        const completedToolSteps = (skillResult.steps || [])
+            .filter(s => (s.kind === 'tool' || s.kind === 'mutation') && s.status === 'completed' && s.tool);
+        const toolCalls = completedToolSteps.map(s => ({ name: s.tool, args: s.args || {} }));
+        const toolResults = completedToolSteps.map(s => ({ ok: true, data: s.result, meta: null }));
+
+        emit({ type: 'status', stage: 'verifying' });
         const verdict = await aiCriticService.verify({ query, finalText, toolCalls, toolResults });
-        const grounded = toolResults.some(result => result.ok);
+        usageMeter?.add(verdict.usage);
+        const grounded = toolResults.length > 0;
 
         return {
             text: finalText.trim(),
-            usage: verdict.usage || null,
             action: null,
             provider: 'capita:skill',
             data: {
@@ -370,11 +447,7 @@ Markdown allowed. Keep it tight.`;
                 confidence: verdict.ok && grounded ? 'grounded' : (grounded ? 'grounded_warning' : 'general'),
                 toolsUsed: toolCalls.map(c => c.name),
                 provenance: toolCalls.map(c => ({ tool: c.name })),
-                critic: verdict.skipped ? { ok: true, skipped: true, reason: verdict.reason || 'unavailable' } : {
-                    ok: verdict.ok,
-                    hallucinations: verdict.hallucinations || [],
-                    confidence: verdict.confidence
-                }
+                critic: this._criticSummary(verdict)
             },
             budget: await aiService.getBudgetStatus(userId, orgId)
         };
@@ -404,69 +477,117 @@ Markdown allowed. Keep it tight.`;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // Unsupported-intent path
+    // ─────────────────────────────────────────────────────────────────────────
+
+    async _runUnsupported(intent, context) {
+        return {
+            text: 'That is outside what I can help with here. I work with your invoices, payments, expenses, compliance deadlines, and customers. Ask me about any of those, for example "Who owes me money?" or "What did I spend this month?"',
+            action: null,
+            provider: 'capita:scope_guard',
+            data: {
+                type: 'general',
+                workspace: null,
+                grounded: false,
+                confidence: 'general',
+                domain: null,
+                toolsUsed: [],
+                provenance: [],
+                critic: null
+            },
+            budget: await aiService.getBudgetStatus(context.user?.id || 'anon', context.organizationId)
+        };
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // Tool-use loop
     // ─────────────────────────────────────────────────────────────────────────
 
-    async _runAgenticLoop(query, context, { traceId } = {}) {
+    /**
+     * One model turn, walking the fallback chain. When `onText` is given the
+     * turn is streamed and text parts are forwarded as they arrive. A model is
+     * only abandoned for the next one if it failed before emitting any text.
+     */
+    async _modelTurn(modelOptions, contents, { onText = null } = {}) {
+        for (const modelName of MODEL_FALLBACK_CHAIN) {
+            let emitted = false;
+            try {
+                const model = this.runtime.getModelWithTools(modelName, modelOptions);
+                if (!model) continue;
+
+                if (!onText) {
+                    const result = await this.runtime.generateContent(modelName, model, { contents });
+                    return { response: result.response, modelName };
+                }
+
+                const result = await this.runtime.generateContentStream(modelName, model, { contents });
+                let sawFunctionCall = false;
+                for await (const chunk of result.stream) {
+                    for (const part of chunk?.candidates?.[0]?.content?.parts || []) {
+                        if (part.functionCall) sawFunctionCall = true;
+                        if (!sawFunctionCall && typeof part.text === 'string' && part.text) {
+                            emitted = true;
+                            onText(part.text);
+                        }
+                    }
+                }
+                return { response: await result.response, modelName };
+            } catch (err) {
+                if (!emitted && this.runtime.isRetryable(err, modelName)) continue;
+                throw err;
+            }
+        }
+        throw new Error('No model available.');
+    }
+
+    async _runAgenticLoop(query, context, { traceId, usageMeter = createUsageMeter(), emit = noopEmit, stream = false } = {}) {
         const orgId = context.organizationId;
         const userId = context.user?.id || 'anon';
 
-        const budget = await aiService._checkPlanBudget(orgId);
-        if (!budget.allowed) throw new Error('AI access is temporarily unavailable. Upgrade or wait for the next usage cycle.');
-        if (!this.runtime.hasModelClient() || this.runtime.isCircuitOpen() || !this.runtime.canMakeRequest()) {
-            throw new Error('AI engine is in cooldown. Please try again in 60s.');
-        }
-
-        const tier = budget.tier || 'starter';
-        const complexity = aiModelRouterService.detectComplexity(query, 0);
-        const selected = aiModelRouterService.selectModel(complexity, tier);
-        const fallbackChain = [selected.name, ...MODEL_FALLBACK_CHAIN.filter(m => m !== selected.name)];
+        await this._assertWithinPlan(orgId);
+        this._assertEngineAvailable();
 
         const systemInstruction = this.buildSystemPrompt(context);
         const tools = this.toolRegistry.getGeminiFunctionDeclarations();
         const history = this._historyToGeminiContents(context.history || []);
         const contents = [...history, { role: 'user', parts: [{ text: query }] }];
+        const toolContext = { ...context, query };
 
         const toolCalls = [];
         const toolResults = [];
         let finalText = '';
-        let usage = null;
         let providerModel = null;
+        let streamedText = false;
+
+        // Only stream prose when no deterministic template is going to replace
+        // it; templates depend solely on the tool results gathered so far.
+        const streamHandler = () => {
+            if (!stream || this._renderGroundedFinanceAnswer(query, toolCalls, toolResults, context)) return null;
+            return (text) => { streamedText = true; emit({ type: 'token', text }); };
+        };
 
         for (let turn = 0; turn < MAX_TOOL_TURNS; turn++) {
-            let response = null;
-            for (const modelName of fallbackChain) {
-                try {
-                    const model = this.runtime.getModelWithTools(modelName, {
-                        tools, systemInstruction, maxOutputTokens: 1200, temperature: 0.4
-                    });
-                    if (!model) continue;
-                    const result = await this.runtime.generateContent(modelName, model, { contents });
-                    response = result.response;
-                    providerModel = modelName;
-                    if (response?.usageMetadata) usage = response.usageMetadata;
-                    break;
-                } catch (err) {
-                    if (this.runtime.isRetryable(err)) continue;
-                    throw err;
-                }
-            }
-            if (!response) throw new Error('No model available.');
+            const { response, modelName } = await this._modelTurn(
+                { tools, systemInstruction, maxOutputTokens: 1200, temperature: 0.4 },
+                contents,
+                { onText: streamHandler() }
+            );
+            providerModel = modelName;
+            usageMeter.add(response?.usageMetadata);
 
             const calls = this._extractFunctionCalls(response);
-            const text = this._extractTextFromResponse(response);
-
             if (calls.length === 0) {
-                finalText = text;
+                finalText = this._extractTextFromResponse(response);
                 break;
             }
 
+            emit({ type: 'status', stage: 'tool', tools: calls.map(c => c.name) });
             contents.push({
                 role: 'model',
                 parts: calls.map(c => ({ functionCall: { name: c.name, args: c.args } }))
             });
 
-            const settled = await Promise.all(calls.map(c => this._runTool(c.name, c.args, { ...context, query }, traceId)));
+            const settled = await Promise.all(calls.map(c => this._runTool(c.name, c.args, toolContext, traceId)));
             calls.forEach((c, i) => { toolCalls.push(c); toolResults.push(settled[i]); });
 
             contents.push({
@@ -481,184 +602,128 @@ Markdown allowed. Keep it tight.`;
         }
 
         if (!finalText) {
-            for (const modelName of fallbackChain) {
-                try {
-                    const model = this.runtime.getModelWithTools(modelName, {
-                        systemInstruction, maxOutputTokens: 1200, temperature: 0.4
-                    });
-                    if (!model) continue;
-                    const result = await this.runtime.generateContent(modelName, model, { contents });
-                    finalText = this._extractTextFromResponse(result.response) || 'I could not produce a complete answer.';
-                    if (result.response?.usageMetadata) usage = result.response.usageMetadata;
-                    providerModel = modelName;
-                    break;
-                } catch (err) {
-                    if (this.runtime.isRetryable(err)) continue;
-                    throw err;
-                }
-            }
+            // Tool budget exhausted: force an answer without tools.
+            const { response, modelName } = await this._modelTurn(
+                { systemInstruction, maxOutputTokens: 1200, temperature: 0.4 },
+                contents,
+                { onText: streamHandler() }
+            );
+            providerModel = modelName;
+            usageMeter.add(response?.usageMetadata);
+            finalText = this._extractTextFromResponse(response) || 'I could not produce a complete answer.';
         }
 
         let workspace = this._findFirstUiTool(toolCalls, toolResults);
-        if (workspace) workspace = await this._enrichWorkspace(workspace, orgId);
+        if (workspace) workspace = await this._enrichWorkspace(workspace, toolContext);
         finalText = this._renderGroundedFinanceAnswer(query, toolCalls, toolResults, context) || finalText;
 
         let actionPayload = null;
         for (let i = 0; i < toolCalls.length; i++) {
-            if (['create_customer', 'create_invoice_draft', 'send_reminder'].includes(toolCalls[i].name) && toolResults[i]?.ok) {
-                const pendingAction = toolResults[i].data;
-                if (pendingAction?.status === 'approval_required') {
-                    actionPayload = {
-                        type: pendingAction.type,
-                        result: pendingAction.data,
-                        requiresApproval: true
-                    };
-                    continue;
-                }
-                const resData = toolResults[i].data?.data || toolResults[i].data;
-                if (resData?.status === 'error') {
-                    continue; // Skip rendering action UI for failed backend operations
-                }
-                if (resData?.type) {
-                    actionPayload = { type: resData.type, result: resData.data || resData };
-                } else {
-                    actionPayload = { type: toolCalls[i].name, result: toolResults[i].data };
-                }
+            if (!APPROVAL_REQUIRED_ACTIONS.includes(toolCalls[i].name) || !toolResults[i]?.ok) continue;
+            const pendingAction = toolResults[i].data;
+            if (pendingAction?.status === 'approval_required') {
+                actionPayload = { type: pendingAction.type, result: pendingAction.data, requiresApproval: true };
+                continue;
             }
+            const resData = toolResults[i].data?.data || toolResults[i].data;
+            if (resData?.status === 'error') continue;
+            actionPayload = resData?.type
+                ? { type: resData.type, result: resData.data || resData }
+                : { type: toolCalls[i].name, result: toolResults[i].data };
         }
 
         const grounded = toolResults.some(r => r.ok);
-        const primaryDomain = workspace?.domain || null;
 
-        // Critic pass — flag (don't block) hallucinations.
+        emit({ type: 'status', stage: 'verifying' });
         const verdict = await aiCriticService.verify({ query, finalText, toolCalls, toolResults });
-        usage = mergeUsage(usage, verdict.usage);
+        usageMeter.add(verdict.usage);
 
         return {
             text: finalText.trim(),
-            usage,
             action: actionPayload,
             provider: `gemini:${providerModel || 'unknown'}`,
+            streamed: streamedText,
             data: {
                 type: workspace ? 'workspace_view' : (grounded ? 'grounded_answer' : 'general'),
                 workspace,
                 confidence: verdict.ok && grounded ? 'grounded' : (grounded ? 'grounded_warning' : 'general'),
                 grounded,
-                domain: primaryDomain,
+                domain: workspace?.domain || null,
                 toolsUsed: toolCalls.map(c => c.name),
                 provenance: toolCalls.map(c => ({ tool: c.name })),
-                critic: verdict.skipped ? null : {
-                    ok: verdict.ok,
-                    hallucinations: verdict.hallucinations || [],
-                    confidence: verdict.confidence
-                }
+                critic: verdict.skipped ? null : this._criticSummary(verdict)
             },
             budget: await aiService.getBudgetStatus(userId, orgId)
         };
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Public API
+    // Routing
     // ─────────────────────────────────────────────────────────────────────────
 
     async _classifyAndRoute(query, context) {
-        const intent = await aiIntentRouterService.classify(query, context);
+        const { usage, ...intent } = await aiIntentRouterService.classify(query, context);
         const q = String(query || '').toLowerCase();
         const asksForCollectionsAction = /\b(chase|collection\s+sweep|run\s+collections?|follow[ -]?up|send|draft|remind|reminder|queue)\b/.test(q);
 
         // An overdue lookup is a read question. Do not turn it into a drafting
         // workflow unless the user actually asks to contact or pursue customers.
         if (intent.suggestedSkill === 'collections_sweep' && !asksForCollectionsAction) {
-            return { route: 'tool_loop', intent: { ...intent, intent: 'data_question', suggestedSkill: null } };
+            return { route: 'tool_loop', intent: { ...intent, intent: 'data_question', suggestedSkill: null }, usage };
         }
 
-        // High-confidence skill match — go deliberative.
         if (intent.intent === 'skill_invocation'
             && intent.suggestedSkill
             && intent.confidence >= SKILL_CONFIDENCE_THRESHOLD) {
-            return { route: 'skill', skillId: intent.suggestedSkill, intent };
+            return { route: 'skill', skillId: intent.suggestedSkill, intent, usage };
         }
 
-        return { route: 'tool_loop', intent };
+        // Only trust "unsupported" from the model with high confidence; the
+        // regex fallback labels anything without a domain keyword unsupported.
+        if (intent.intent === 'unsupported'
+            && String(intent.source || '').startsWith('model:')
+            && intent.confidence >= UNSUPPORTED_CONFIDENCE_THRESHOLD) {
+            return { route: 'unsupported', intent, usage };
+        }
+
+        return { route: 'tool_loop', intent, usage };
     }
 
-    async processQuery(query, context = {}) {
-        const traceId = aiTraceService.createTraceId();
+    // ─────────────────────────────────────────────────────────────────────────
+    // Public API
+    // ─────────────────────────────────────────────────────────────────────────
 
-        const session = await aiSessionManagerService.getOrCreateSession(
-            context.organizationId, context.user?.id, context.conversationId
-        );
-
-        const cacheContext = {
+    _cacheContext(context) {
+        return {
             userId: context.user?.id,
             conversationId: context.conversationId,
             persona: context.businessType,
             history: context.history || []
         };
-        const cached = await aiCachingService.get('chat', context.organizationId, query, cacheContext);
-        if (cached && !context.skipCache) {
-            cached.data.traceId = traceId;
-            return cached.data;
-        }
-
-        await aiTraceService.log({
-            traceId,
-            organizationId: context.organizationId,
-            userId: context.user?.id,
-            conversationId: context.conversationId || null,
-            stage: 'plan',
-            query,
-            input: { query },
-            output: {}
-        });
-
-        const { route, skillId, intent } = await this._classifyAndRoute(query, { ...context, session });
-
-        await aiTraceService.log({
-            traceId,
-            organizationId: context.organizationId,
-            userId: context.user?.id,
-            stage: 'route',
-            input: { query },
-            output: { route, skillId: skillId || null, intent }
-        }).catch(() => {});
-
-        let result;
-        if (route === 'skill') {
-            result = await this._runSkill(skillId, query, context, { traceId });
-            result.data = { ...result.data, intent };
-        } else {
-            result = await this._runAgenticLoop(query, context, { traceId });
-            result.data = { ...result.data, intent };
-        }
-        result.traceId = traceId;
-
-        aiSessionManagerService.addMessage(session, { role: 'user', content: query, intent: intent?.intent, domain: intent?.domain });
-        aiSessionManagerService.addMessage(session, {
-            role: 'assistant',
-            content: result.text,
-            domain: result.data?.domain
-        });
-
-        // Only cache context-free conversational answers. Tool-backed answers can
-        // become stale as soon as invoices, payments, or expenses change.
-        if (result.data?.intent?.intent === 'conversational' && !result.data?.grounded) {
-            await aiCachingService.set('chat', context.organizationId, query, result, {
-                persist: true,
-                context: cacheContext
-            });
-        }
-        return result;
     }
 
-    async *processQueryStream(query, context = {}) {
+    /**
+     * Cached conversational answer, if any. Controllers call this BEFORE
+     * reserving quota so cache hits are free for the customer.
+     */
+    async getCachedResponse(query, context = {}) {
+        if (context.skipCache) return null;
+        const cached = await aiCachingService.get('chat', context.organizationId, query, this._cacheContext(context));
+        if (!cached?.data) return null;
+        return { ...cached.data, traceId: aiTraceService.createTraceId(), cached: true };
+    }
+
+    async _execute(query, context = {}, { emit = noopEmit, stream = false } = {}) {
         const traceId = aiTraceService.createTraceId();
+        const usageMeter = createUsageMeter();
+        // Per-request memo for read-model scans shared by all tools this turn.
+        const requestContext = { ...context, readCache: new Map() };
 
         const session = await aiSessionManagerService.getOrCreateSession(
             context.organizationId, context.user?.id, context.conversationId
         );
 
-        await aiTraceService.log({
+        aiTraceService.log({
             traceId,
             organizationId: context.organizationId,
             userId: context.user?.id,
@@ -667,26 +732,88 @@ Markdown allowed. Keep it tight.`;
             query,
             input: { query },
             output: {}
-        });
+        }).catch(() => {});
 
-        const { route, skillId, intent } = await this._classifyAndRoute(query, { ...context, session });
+        emit({ type: 'status', stage: 'routing' });
+        const { route, skillId, intent, usage: routerUsage } = await this._classifyAndRoute(query, { ...requestContext, session });
+        usageMeter.add(routerUsage);
+
+        aiTraceService.log({
+            traceId,
+            organizationId: context.organizationId,
+            userId: context.user?.id,
+            conversationId: context.conversationId || null,
+            stage: 'route',
+            input: { query },
+            output: { route, skillId: skillId || null, intent }
+        }).catch(() => {});
+        emit({ type: 'status', stage: 'routed', route, skillId: skillId || null, domain: intent?.domain || null });
 
         let result;
         if (route === 'skill') {
-            result = await this._runSkill(skillId, query, context, { traceId });
-            result.data = { ...result.data, intent };
+            result = await this._runSkill(skillId, query, requestContext, { traceId, usageMeter, emit });
+        } else if (route === 'unsupported') {
+            result = await this._runUnsupported(intent, requestContext);
         } else {
-            result = await this._runAgenticLoop(query, context, { traceId });
-            result.data = { ...result.data, intent };
+            result = await this._runAgenticLoop(query, requestContext, { traceId, usageMeter, emit, stream });
         }
+        result.data = { ...result.data, intent };
+        result.usage = usageMeter.value;
+        result.traceId = traceId;
 
         aiSessionManagerService.addMessage(session, { role: 'user', content: query, intent: intent?.intent, domain: intent?.domain });
-        aiSessionManagerService.addMessage(session, {
-            role: 'assistant',
-            content: result.text,
-            domain: result.data?.domain
-        });
+        aiSessionManagerService.addMessage(session, { role: 'assistant', content: result.text, domain: result.data?.domain });
 
+        // Only cache context-free conversational answers. Tool-backed answers can
+        // become stale as soon as invoices, payments, or expenses change.
+        if (intent?.intent === 'conversational' && !result.data?.grounded && !result.action) {
+            const { streamed, ...cacheable } = result;
+            aiCachingService.set('chat', context.organizationId, query, cacheable, {
+                persist: true,
+                context: this._cacheContext(context)
+            }).catch(() => {});
+        }
+        return result;
+    }
+
+    async processQuery(query, context = {}) {
+        const { streamed, ...result } = await this._execute(query, context);
+        return result;
+    }
+
+    /**
+     * Async generator of SSE-ready events:
+     *   { type: 'status', stage, ... }   progress (routing, tool, skill, verifying)
+     *   { type: 'token', text }          final-answer text as it is generated
+     *   { type: 'complete', ... }        authoritative final payload
+     */
+    async *processQueryStream(query, context = {}) {
+        const queue = [];
+        let wake = null;
+        const push = (event) => {
+            queue.push(event);
+            if (wake) { wake(); wake = null; }
+        };
+
+        let finished = false;
+        let failure = null;
+        let result = null;
+        this._execute(query, context, { emit: push, stream: true })
+            .then((value) => { result = value; })
+            .catch((error) => { failure = error; })
+            .finally(() => { finished = true; push(null); });
+
+        while (true) {
+            if (!queue.length) {
+                if (finished) break;
+                await new Promise((resolve) => { wake = resolve; });
+                continue;
+            }
+            const event = queue.shift();
+            if (event) yield event;
+        }
+
+        if (failure) throw failure;
         yield {
             type: 'complete',
             text: result.text,
@@ -695,7 +822,7 @@ Markdown allowed. Keep it tight.`;
             provider: result.provider,
             budget: result.budget,
             data: result.data,
-            traceId
+            traceId: result.traceId
         };
     }
 }

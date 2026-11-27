@@ -8,14 +8,18 @@ import { PERSONA_META, DEFAULT_META, defaultActions, personaActions } from '../.
 import { getTierLimit } from '../../../core/config/tierConfig.js';
 import { toDecimal } from '../../../core/lib/financialMath.js';
 import {
-    AI_ACCESS_EXHAUSTED_MESSAGE,
     CACHE_TTL,
-    calculateAICost,
     checkAICreditLimit,
     getAIContext,
     getAIUsageData,
     getOrganizationSettings,
-    insightsCache
+    insightsCache,
+    limitReachedPayload,
+    persistChatExchange,
+    recordAIUsage,
+    releaseAICredit,
+    resolveConversationHistory,
+    withAICredit
 } from './shared.js';
 
 const assertConversationOwnership = async (conversationId, req) => {
@@ -28,6 +32,16 @@ const assertConversationOwnership = async (conversationId, req) => {
         .eq('user_id', req.user.id)
         .maybeSingle();
     if (error || !data) throw new APIError('Conversation not found', 404);
+};
+
+/** Shared preamble for chat endpoints: ownership, trusted history, context. */
+const prepareChat = async (req) => {
+    const { query, agentId, persona, history, conversationId } = req.body;
+    if (!query) throw new APIError('Query is required', 400);
+    await assertConversationOwnership(conversationId, req);
+    const resolvedHistory = await resolveConversationHistory(req, conversationId, history);
+    const context = await getAIContext(req, persona, agentId, resolvedHistory);
+    return { query, conversationId, context };
 };
 
 export const getAIUsageStatus = async (req, res) => {
@@ -62,104 +76,55 @@ export const getConfig = async (req, res) => {
 };
 
 export const processChat = async (req, res) => {
-    const { query, agentId, persona, history, conversationId: incomingConvId } = req.body;
+    const { query, conversationId, context } = await prepareChat(req);
 
-    if (!query) throw new APIError('Query is required', 400);
-    await assertConversationOwnership(incomingConvId, req);
-
-    const creditStatus = await checkAICreditLimit(req);
-    if (!creditStatus.allowed) {
-        return res.status(200).json({
-            error: 'AI access unavailable',
-            is_limit_reached: true,
-            text: AI_ACCESS_EXHAUSTED_MESSAGE,
-            provider: 'system:billing_gate'
-        });
+    // Cache hits are answered before reserving quota, so they are free.
+    const cached = await aiOrchestratorService.getCachedResponse(query, context);
+    if (cached) {
+        cached.conversationId = await persistChatExchange(req, conversationId, query, cached);
+        return res.json(cached);
     }
 
-    const context = await getAIContext(req, persona, agentId, history);
-    const response = await aiOrchestratorService.processQuery(query, context);
+    const credit = await checkAICreditLimit(req);
+    if (!credit.allowed) return res.status(200).json(limitReachedPayload());
 
-    const modelUsed = response.provider?.split(':')?.[1] || 'gemini-2.5-flash';
-    const { tokens, cost } = calculateAICost(response.usage, modelUsed);
-
-    if (tokens > 0 || cost > 0) {
-        await supabase.from('ai_requests').insert([{
-            organization_id: req.user.organizationId,
-            user_id: req.user.id,
-            model_name: modelUsed,
-            total_tokens: tokens,
-            cost
-        }]);
-    }
-
-    try {
-        let conversationId = incomingConvId;
-
-        if (!conversationId) {
-            const { data: newConv, error: convError } = await supabase
-                .from('ai_conversations')
-                .insert([{
-                    organization_id: req.user.organizationId,
-                    user_id: req.user.id,
-                    title: query.length > 40 ? query.substring(0, 40) + '...' : query
-                }])
-                .select()
-                .single();
-
-            if (convError) throw convError;
-            conversationId = newConv.id;
-        }
-
-        await supabase.from('ai_chat_messages').insert([
-            { organization_id: req.user.organizationId, user_id: req.user.id, conversation_id: conversationId, role: 'user', content: query },
-            { organization_id: req.user.organizationId, user_id: req.user.id, conversation_id: conversationId, role: 'model', content: response.text, data: response.data || null }
-        ]);
-
-        response.conversationId = conversationId;
-    } catch (histError) {
-        console.error('Failed to save chat history:', histError.message);
-    }
-
+    const response = await withAICredit(req, credit, () => aiOrchestratorService.processQuery(query, context));
+    await recordAIUsage(req, response);
+    response.conversationId = await persistChatExchange(req, conversationId, query, response);
     res.json(response);
 };
 
 export const processChatStream = async (req, res) => {
-    const { query, agentId, persona, history, conversationId: incomingConvId } = req.body;
     let aborted = false;
     let heartbeatTimer = null;
+    let credit = null;
+    let completed = false;
 
     const send = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
 
-    if (!query) {
-        res.status(400).json({ error: 'Query is required' });
-        return;
-    }
+    let prepared;
     try {
-        await assertConversationOwnership(incomingConvId, req);
+        prepared = await prepareChat(req);
     } catch (error) {
-        res.status(error.statusCode || 404).json({ error: error.message || 'Conversation not found' });
+        res.status(error.statusCode || 500).json({ error: error.message || 'AI processing failed.' });
         return;
     }
+    const { query, conversationId: incomingConvId, context } = prepared;
 
     try {
-        let creditStatus;
-        try {
-            creditStatus = await checkAICreditLimit(req);
-        } catch (error) {
-            res.status(503).json({ error: error.message || 'AI quota service is unavailable.' });
-            return;
+        const cached = await aiOrchestratorService.getCachedResponse(query, context).catch(() => null);
+        if (!cached) {
+            try {
+                credit = await checkAICreditLimit(req);
+            } catch (error) {
+                res.status(503).json({ error: error.message || 'AI quota service is unavailable.' });
+                return;
+            }
+            if (!credit.allowed) {
+                res.status(200).json(limitReachedPayload());
+                return;
+            }
         }
-        if (!creditStatus.allowed) {
-            res.status(200).json({
-                error: 'AI access unavailable',
-                is_limit_reached: true,
-                text: AI_ACCESS_EXHAUSTED_MESSAGE,
-                provider: 'system:billing_gate'
-            });
-            return;
-        }
-        const context = await getAIContext(req, persona, agentId, history);
 
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -179,58 +144,23 @@ export const processChatStream = async (req, res) => {
             }
         }, 5000);
 
-        const stream = aiOrchestratorService.processQueryStream(query, context);
+        const stream = cached
+            ? (async function* () { yield { type: 'complete', ...cached }; })()
+            : aiOrchestratorService.processQueryStream(query, context);
 
         for await (const chunk of stream) {
-            if (aborted) break;
+            if (chunk.type !== 'complete') {
+                if (!aborted) send(chunk);
+                continue;
+            }
 
-            if (chunk.type === 'token') {
-                send({ type: 'token', text: chunk.text });
-            } else if (chunk.type === 'gen_ui') {
-                send(chunk);
-            } else if (chunk.type === 'complete') {
-                const modelUsed = chunk.provider?.split(':')?.[1] || 'gemini-2.5-flash';
-                const { tokens, cost } = calculateAICost(chunk.usage, modelUsed);
+            completed = true;
+            if (!cached) await recordAIUsage(req, chunk);
+            // Persist even if the client disconnected: the answer was produced
+            // (and paid for) and should appear in the conversation history.
+            const conversationId = await persistChatExchange(req, incomingConvId, query, chunk);
 
-                try {
-                    if (tokens > 0 || cost > 0) {
-                        await supabase.from('ai_requests').insert([{
-                            organization_id: req.user.organizationId,
-                            user_id: req.user.id,
-                            model_name: modelUsed,
-                            total_tokens: tokens,
-                            cost
-                        }]);
-                    }
-                } catch (e) {
-                    console.error('Stream audit log failed:', e.message);
-                }
-
-                let conversationId = incomingConvId;
-                try {
-                    if (!conversationId) {
-                        const { data: newConv } = await supabase
-                            .from('ai_conversations')
-                            .insert([{
-                                organization_id: req.user.organizationId,
-                                user_id: req.user.id,
-                                title: query.length > 40 ? query.substring(0, 40) + '...' : query
-                            }])
-                            .select()
-                            .single();
-                        conversationId = newConv?.id;
-                    }
-
-                    if (conversationId) {
-                        supabase.from('ai_chat_messages').insert([
-                            { organization_id: req.user.organizationId, user_id: req.user.id, conversation_id: conversationId, role: 'user', content: query },
-                            { organization_id: req.user.organizationId, user_id: req.user.id, conversation_id: conversationId, role: 'model', content: chunk.text }
-                        ]).then(() => {}).catch(e => console.error('Stream history save failed:', e.message));
-                    }
-                } catch (histErr) {
-                    console.error('Stream history save failed:', histErr.message);
-                }
-
+            if (!aborted) {
                 send({
                     type: 'complete',
                     text: chunk.text,
@@ -238,14 +168,16 @@ export const processChatStream = async (req, res) => {
                     usage: chunk.usage,
                     provider: chunk.provider,
                     conversationId,
+                    traceId: chunk.traceId,
                     budget: chunk.budget,
                     data: chunk.data,
-                    cached: chunk.cached
+                    cached: Boolean(cached)
                 });
             }
         }
     } catch (error) {
         console.error('processChatStream error:', error.message);
+        if (!completed) await releaseAICredit(req, credit);
         if (!res.headersSent) {
             res.status(error.statusCode || 503).json({ error: error.message || 'AI processing failed.' });
             return;
@@ -272,7 +204,9 @@ export const getDomainWorkspace = async (req, res) => {
         throw new APIError('Unsupported AI workspace domain', 400);
     }
 
-    const workspace = await aiGuidedDeskService.getWorkspace(domain, req.user.organizationId, view);
+    const settings = await getOrganizationSettings(req.user.organizationId).catch(() => null);
+    const businessType = req.query?.persona || settings?.businessType || 'solopreneur';
+    const workspace = await aiGuidedDeskService.getWorkspace(domain, req.user.organizationId, view, { businessType });
     res.json(workspace);
 };
 
@@ -281,157 +215,72 @@ export const magicFill = async (req, res) => {
 
     if (!text) throw new APIError('Text input is required', 400);
 
-    const creditStatus = await checkAICreditLimit(req);
-    if (!creditStatus.allowed) {
-        return res.status(200).json({
-            error: 'AI access unavailable',
-            is_limit_reached: true,
-            text: AI_ACCESS_EXHAUSTED_MESSAGE,
-            provider: 'system:billing_gate'
-        });
-    }
+    const credit = await checkAICreditLimit(req);
+    if (!credit.allowed) return res.status(200).json(limitReachedPayload());
 
-    const parsed = await aiService.parseInvoiceText(text, `${req.user.organizationId}:${req.user.id}`);
-    const modelUsed = parsed.provider?.split(':')?.[1] || 'gemini-2.5-flash';
-    const { tokens, cost } = calculateAICost(parsed.usage, modelUsed);
-
-    await supabase.from('ai_requests').insert([{
-        organization_id: req.user.organizationId,
-        user_id: req.user.id,
-        model_name: modelUsed,
-        total_tokens: tokens,
-        cost
-    }]);
-
+    const parsed = await withAICredit(req, credit, () =>
+        aiService.parseInvoiceText(text, `${req.user.organizationId}:${req.user.id}`));
+    await recordAIUsage(req, parsed);
     res.json(parsed);
 };
 
 export const auditInvoice = async (req, res) => {
-    const creditStatus = await checkAICreditLimit(req);
-    if (!creditStatus.allowed) {
+    const credit = await checkAICreditLimit(req);
+    if (!credit.allowed) {
         return res.json({
             riskScore: 0,
-            suggestions: ['Audit unavailable on free tier.'],
+            suggestions: ['AI audit is unavailable until your AI usage resets or your plan is upgraded.'],
             is_limit_reached: true
         });
     }
 
-    const audit = await aiService.auditInvoice(req.body, `${req.user.organizationId}:${req.user.id}`);
-    const modelUsed = audit.provider?.split(':')?.[1] || 'gemini-2.5-flash';
-    const { tokens, cost } = calculateAICost(audit.usage, modelUsed);
-
-    await supabase.from('ai_requests').insert([{
-        organization_id: req.user.organizationId,
-        user_id: req.user.id,
-        model_name: modelUsed,
-        total_tokens: tokens,
-        cost
-    }]);
-
+    const audit = await withAICredit(req, credit, () =>
+        aiService.auditInvoice(req.body, `${req.user.organizationId}:${req.user.id}`));
+    await recordAIUsage(req, audit);
     res.json(audit);
 };
 
+// Rule-based (no model call), so it does not consume AI quota.
 export const getInsights = async (req, res) => {
     const orgId = req.user.organizationId;
     const { persona } = req.query;
     const cacheKey = `${orgId}:${persona || 'default'}`;
 
-    const creditStatus = await checkAICreditLimit(req);
-    if (!creditStatus.allowed) {
-        return res.json({
-            data: [],
-            is_limit_reached: true,
-            text: AI_ACCESS_EXHAUSTED_MESSAGE,
-            provider: 'system:billing_gate'
-        });
-    }
-
-    if (insightsCache.has(cacheKey)) {
-        const cached = insightsCache.get(cacheKey);
-        if (Date.now() - cached.timestamp < CACHE_TTL) {
-            console.log('⚡ Serving cached insights for', cacheKey);
-            return res.json(cached.data);
-        }
+    const cached = insightsCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
+        return res.json(cached.data);
     }
 
     const [
-        invoicesRes,
-        customersRes,
         settingsBundle,
         stats,
-        revenueTrends,
-        customerInsights,
-        healthScore,
         safeToSpend,
         personaStats
     ] = await Promise.all([
-        Promise.resolve(supabase.from('invoices').select('*').eq('organization_id', req.user.organizationId)).catch(() => ({ data: [] })),
-        Promise.resolve(supabase.from('customers').select('*').eq('organization_id', req.user.organizationId)).catch(() => ({ data: [] })),
-        Promise.resolve(getOrganizationSettings(req.user.organizationId)).catch(() => ({ raw: {}, mapped: {}, currency: 'INR' })),
-        analyticsService.getDashboardStats(req.user.organizationId).catch(() => ({})),
-        analyticsService.getRevenueTrends(req.user.organizationId, 'monthly').catch(() => ([])),
-        analyticsService.getCustomerInsights(req.user.organizationId).catch(() => ([])),
-        analyticsService.getBusinessHealthScore(req.user.organizationId).catch(() => ({})),
-        analyticsService.getSafeToSpend(req.user.organizationId).catch(() => ({})),
-        analyticsService.getPersonaStats(req.user.organizationId, persona || 'solopreneur').catch(() => ({}))
+        Promise.resolve(getOrganizationSettings(orgId)).catch(() => ({ raw: {}, mapped: {}, currency: 'INR' })),
+        analyticsService.getDashboardStats(orgId).catch(() => ({})),
+        analyticsService.getSafeToSpend(orgId).catch(() => ({})),
+        analyticsService.getPersonaStats(orgId, persona || 'solopreneur').catch(() => ({}))
     ]);
 
-    const context = {
+    const insights = await aiService.generateInsights({
         user: req.user,
         organizationId: orgId,
-        invoices: invoicesRes?.data || [],
-        customers: customersRes?.data || [],
         settings: settingsBundle?.mapped || {},
         currency: settingsBundle?.currency || 'INR',
         stats: stats || {},
         safeToSpend: safeToSpend || {},
         personaStats: personaStats || {},
-        trends: Array.isArray(revenueTrends) ? revenueTrends.slice(-6) : [],
-        topCustomers: Array.isArray(customerInsights) ? customerInsights.slice(0, 3) : [],
-        health: healthScore || {},
         businessType: persona
-    };
-
-    const insights = await aiService.generateInsights(context);
-
-    let tokens = 0;
-    let cost = 0;
-    if (insights.usage) {
-        const usageData = calculateAICost(insights.usage, 'gemini-2.5-flash');
-        tokens = usageData.tokens;
-        cost = usageData.cost;
-    }
-
-    insightsCache.set(cacheKey, {
-        data: insights,
-        timestamp: Date.now()
     });
 
-    await supabase.from('ai_requests').insert([{
-        organization_id: req.user.organizationId,
-        user_id: req.user.id,
-        model_name: 'gemini-2.5-flash',
-        total_tokens: tokens,
-        cost
-    }]);
-
+    insightsCache.set(cacheKey, { data: insights, timestamp: Date.now() });
     res.json(insights);
 };
 
+// Local trailing-average forecast (no model call), so it does not consume AI quota.
 export const predictRevenue = async (req, res) => {
-    const creditStatus = await checkAICreditLimit(req);
-    if (!creditStatus.allowed) {
-        return res.status(200).json({
-            error: 'AI access unavailable',
-            is_limit_reached: true,
-            text: AI_ACCESS_EXHAUSTED_MESSAGE,
-            provider: 'system:billing_gate'
-        });
-    }
-
-    const inputData = req.body?.historicalData;
-
-    let historicalData = inputData;
+    let historicalData = req.body?.historicalData;
     if (!historicalData || (Array.isArray(historicalData) && historicalData.length === 0)) {
         const { data: invoices } = await supabase
             .from('invoices')
@@ -439,8 +288,7 @@ export const predictRevenue = async (req, res) => {
             .eq('organization_id', req.user.organizationId)
             .order('createdAt', { ascending: true });
 
-        const safeInvoices = invoices || [];
-        const monthlyTotals = safeInvoices.reduce((acc, inv) => {
+        const monthlyTotals = (invoices || []).reduce((acc, inv) => {
             if (inv.status !== 'paid') return acc;
             const month = new Date(inv.createdAt).toISOString().slice(0, 7);
             acc[month] = (acc[month] || toDecimal(0)).plus(inv.total || 0);
@@ -449,6 +297,5 @@ export const predictRevenue = async (req, res) => {
         historicalData = Object.fromEntries(Object.entries(monthlyTotals).map(([month, amount]) => [month, amount.toNumber()]));
     }
 
-    const forecast = aiService.predictRevenue(historicalData);
-    res.json(forecast);
+    res.json(aiService.predictRevenue(historicalData));
 };

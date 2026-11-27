@@ -3,6 +3,11 @@ import aiReadModelService from './readModel.service.js';
 import aiSemanticSearchService from '../search/semantic.service.js';
 import aiActionExecutorService from '../actions/executor.service.js';
 import { toDecimal } from '../../../core/lib/financialMath.js';
+import { escapeLikePattern } from '../actions/executor.service.js';
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PATTERN_LOOKBACK_DAYS = 365;
+const ON_TIME_GRACE_DAYS = 5;
 
 const TOOL_DEFINITIONS = {
     get_dashboard_snapshot: {
@@ -107,14 +112,14 @@ const TOOL_DEFINITIONS = {
     get_upcoming_deadlines: {
         id: 'get_upcoming_deadlines',
         label: 'Upcoming Deadlines',
-        description: 'Lists all upcoming compliance deadlines and due dates in the next 30 days. Use for questions about what\'s due soon.',
+        description: 'Lists every open compliance deadline due in the next 30 days, plus overdue and due-this-week counts. Use for questions about what\'s due soon.',
         uiComponent: 'ai_domain_compliance',
         category: 'compliance'
     },
     get_business_metrics_summary: {
         id: 'get_business_metrics_summary',
         label: 'Business Metrics Summary',
-        description: 'Comprehensive metrics including KPIs like revenue growth, expense ratio, customer acquisition cost, etc. Use for detailed business analytics.',
+        description: 'All-time KPI summary: paid-invoice and recorded-expense totals, invoice collection rate (paid ÷ issued invoices), pending payments, overdue invoice count, and customer count. Does not include profit, growth rates, or acquisition cost.',
         uiComponent: null,
         category: 'business_health'
     },
@@ -128,7 +133,7 @@ const TOOL_DEFINITIONS = {
     get_payment_patterns: {
         id: 'get_payment_patterns',
         label: 'Customer Payment Patterns',
-        description: 'Analyzes payment behavior patterns across all customers — who pays on time, who pays late, average delay days, and late-payer risk. Use for questions about which customers are reliable, who to follow up with first, or understanding collection risk.',
+        description: 'Analyzes how late each customer pays relative to invoice due dates over the last 12 months — reliable / slow / irregular, average days late, and on-time rate. Use for questions about which customers are reliable, who to follow up with first, or collection risk.',
         uiComponent: 'ai_domain_customers',
         category: 'customers'
     },
@@ -160,15 +165,6 @@ class AIToolRegistryService {
         return TOOL_DEFINITIONS[toolId] || null;
     }
 
-    getAllToolDeclarations() {
-        // Expose tool schema for Gemini structured output routing
-        return Object.values(TOOL_DEFINITIONS).map(tool => ({
-            id: tool.id,
-            label: tool.label,
-            description: tool.description
-        }));
-    }
-
     /**
      * Returns Gemini-compatible functionDeclarations for native tool calling.
      * Args are intentionally minimal — most tools take none; the few that do
@@ -178,11 +174,13 @@ class AIToolRegistryService {
         const argSchemas = {
             get_customer_details: {
                 type: 'object',
-                properties: { customerId: { type: 'string', description: 'Customer ID or name to look up.' } }
+                properties: { customerId: { type: 'string', description: 'Customer ID or customer name to look up.' } },
+                required: ['customerId']
             },
             get_customer_payment_history: {
                 type: 'object',
-                properties: { customerId: { type: 'string', description: 'Customer ID or name to look up.' } }
+                properties: { customerId: { type: 'string', description: 'Customer ID or customer name to look up.' } },
+                required: ['customerId']
             },
             get_knowledge_base: {
                 type: 'object',
@@ -247,47 +245,115 @@ class AIToolRegistryService {
         return TOOL_DEFINITIONS[toolId]?.uiComponent || null;
     }
 
+    /**
+     * Read-model call memoized for the lifetime of one chat request. The
+     * orchestrator puts a Map on `context.readCache`; parallel tool calls in
+     * the same turn (and composite tools) then share one full-table scan
+     * instead of each re-reading every invoice/payment/expense.
+     */
+    _read(context, method, ...args) {
+        const cache = context?.readCache;
+        if (!(cache instanceof Map)) return aiReadModelService[method](...args);
+        const key = `${method}:${JSON.stringify(args)}`;
+        if (!cache.has(key)) {
+            const promise = Promise.resolve().then(() => aiReadModelService[method](...args));
+            promise.catch(() => cache.delete(key));
+            cache.set(key, promise);
+        }
+        return cache.get(key);
+    }
+
+    /**
+     * The model may pass a customer UUID or a name. Resolve to a single
+     * customer in this organization, or explain why that is not possible.
+     */
+    async resolveCustomer(organizationId, reference) {
+        const ref = String(reference || '').trim();
+        if (!ref) return { status: 'missing', message: 'A customer ID or name is required.' };
+
+        if (UUID_PATTERN.test(ref)) {
+            const { data, error } = await supabase
+                .from('customers')
+                .select('id, name, email')
+                .eq('organization_id', organizationId)
+                .eq('id', ref)
+                .maybeSingle();
+            if (error) throw error;
+            return data
+                ? { status: 'found', customer: data }
+                : { status: 'not_found', message: 'No customer with that ID exists in this workspace.' };
+        }
+
+        const { data, error } = await supabase
+            .from('customers')
+            .select('id, name, email')
+            .eq('organization_id', organizationId)
+            .ilike('name', `%${escapeLikePattern(ref)}%`)
+            .limit(5);
+        if (error) throw error;
+        const matches = data || [];
+        const exact = matches.filter(c => String(c.name || '').toLowerCase() === ref.toLowerCase());
+        if (exact.length === 1) return { status: 'found', customer: exact[0] };
+        if (matches.length === 1) return { status: 'found', customer: matches[0] };
+        if (matches.length === 0) return { status: 'not_found', message: `No customer named "${ref}" was found.` };
+        return {
+            status: 'ambiguous',
+            message: `Several customers match "${ref}". Ask the user which one they mean.`,
+            candidates: matches.map(c => ({ id: c.id, name: c.name }))
+        };
+    }
+
+    _customerLookupFailure(resolution, organizationId, source) {
+        return {
+            data: { customerResolved: false, ...resolution },
+            meta: { source, generated_at: new Date().toISOString(), organization_id: organizationId, domain: 'customers' }
+        };
+    }
+
     async executeTool(toolId, context = {}, args = {}) {
         const organizationId = context.organizationId;
 
         switch (toolId) {
             case 'get_dashboard_snapshot':
-                return aiReadModelService.getDashboardSnapshot(organizationId);
+                return this._read(context, 'getDashboardSnapshot', organizationId);
             case 'get_recent_activity':
-                return aiReadModelService.getRecentActivity(organizationId);
+                return this._read(context, 'getRecentActivity', organizationId);
             case 'get_invoice_workspace':
-                return aiReadModelService.getInvoiceWorkspace(organizationId);
+                return this._read(context, 'getInvoiceWorkspace', organizationId);
             case 'get_payment_workspace':
-                return aiReadModelService.getPaymentWorkspace(organizationId);
+                return this._read(context, 'getPaymentWorkspace', organizationId);
             case 'get_expense_workspace':
-                return aiReadModelService.getExpenseWorkspace(organizationId);
+                return this._read(context, 'getExpenseWorkspace', organizationId);
             case 'get_compliance_workspace':
-                return aiReadModelService.getComplianceWorkspace(organizationId);
+                return this._read(context, 'getComplianceWorkspace', organizationId);
             case 'get_knowledge_base':
                 return aiSemanticSearchService.search(organizationId, args.query || context.query || '');
             case 'get_customer_insights':
-                return aiReadModelService.getCustomerPortfolio(organizationId);
-            case 'get_customer_details':
-                return aiReadModelService.getCustomerDetail(organizationId, args.customerId || context.customerId || null);
+                return this._read(context, 'getCustomerPortfolio', organizationId);
+            case 'get_customer_details': {
+                const resolution = await this.resolveCustomer(organizationId, args.customerId || context.customerId);
+                if (resolution.status !== 'found') return this._customerLookupFailure(resolution, organizationId, 'get_customer_details');
+                return this._read(context, 'getCustomerDetail', organizationId, resolution.customer.id);
+            }
             case 'get_overdue_invoices':
-                return aiReadModelService.getOverdueReceivables(organizationId);
-            
+                return this._read(context, 'getOverdueReceivables', organizationId);
+
             case 'predict_cash_shortfall':
                 return this.predictCashShortfall(organizationId);
             case 'get_payment_patterns':
                 return this.getPaymentPatterns(organizationId);
             case 'get_cash_flow_trend':
-                return this.getCashFlowTrend(organizationId, context.query || '');
+                return this.getCashFlowTrend(organizationId, context.query || '', context);
             case 'get_profitability_analysis':
-                return this.getProfitabilityAnalysis(organizationId);
+                return this.getProfitabilityAnalysis(organizationId, context);
             case 'get_customer_payment_history':
                 return this.getCustomerPaymentHistory(organizationId, args.customerId);
             case 'get_expense_category_breakdown':
-                return this.getExpenseCategoryBreakdown(organizationId);
+                return this.getExpenseCategoryBreakdown(organizationId, context);
             case 'get_upcoming_deadlines':
-                return this.getUpcomingDeadlines(organizationId);
+                return this.getUpcomingDeadlines(organizationId, context);
             case 'get_business_metrics_summary':
-                return this.getBusinessMetricsSummary(organizationId);
+                return this.getBusinessMetricsSummary(organizationId, context);
             case 'create_customer':
                 return { data: aiActionExecutorService.prepareAction('create_customer', args) };
             case 'create_invoice_draft':
@@ -317,93 +383,113 @@ class AIToolRegistryService {
         };
     }
 
-    async getPaymentPatterns(organizationId) {
-        const { data: payments, error } = await supabase
-            .from('payments')
-            .select('customer_id, amount, date, created_at')
-            .eq('organization_id', organizationId)
-            .order('date', { ascending: false })
-            .limit(200);
+    /**
+     * Payments carry `invoiceId`, not a customer, so customer and due date come
+     * from the joined invoice. Reliability is based on how late payments land
+     * relative to the invoice due date (the thing collections cares about).
+     */
+    async _getPaymentsWithInvoices(organizationId, { customerId = null, sinceDays = PATTERN_LOOKBACK_DAYS } = {}) {
+        const since = new Date(Date.now() - sinceDays * 24 * 60 * 60 * 1000).toISOString();
+        const rows = [];
+        for (let from = 0; ; from += 1000) {
+            let query = supabase
+                .from('payments')
+                .select('id, amount, date, created_at, status, invoiceId, invoices!inner(id, customer_id, invoiceNumber, dueDate, buyer)')
+                .eq('organization_id', organizationId)
+                .gte('date', since)
+                .order('date', { ascending: false })
+                .order('id', { ascending: true })
+                .range(from, from + 999);
+            if (customerId) query = query.eq('invoices.customer_id', customerId);
+            const { data, error } = await query;
+            if (error) throw error;
+            rows.push(...(data || []));
+            if (!data || data.length < 1000) break;
+        }
+        return rows.filter(p => (p.status || 'completed') === 'completed');
+    }
 
-        if (error || !payments?.length) {
-            return {
-                data: { patterns: [], summary: { totalCustomers: 0, latePayerCount: 0, onTimeRate: 0 } },
-                meta: { source: 'get_payment_patterns', generated_at: new Date().toISOString(), organization_id: organizationId, domain: 'customers' }
-            };
+    _daysLate(payment) {
+        const paidAt = new Date(payment.date || payment.created_at).getTime();
+        const due = new Date(payment.invoices?.dueDate || '').getTime();
+        if (!Number.isFinite(paidAt) || !Number.isFinite(due)) return null;
+        return Math.round((paidAt - due) / (24 * 60 * 60 * 1000));
+    }
+
+    async getPaymentPatterns(organizationId) {
+        const meta = { source: 'get_payment_patterns', generated_at: new Date().toISOString(), organization_id: organizationId, domain: 'customers', lookback_days: PATTERN_LOOKBACK_DAYS };
+        const payments = await this._getPaymentsWithInvoices(organizationId);
+        const withCustomer = payments.filter(p => p.invoices?.customer_id);
+        if (!withCustomer.length) {
+            return { data: { patterns: [], summary: { totalCustomers: 0, latePayerCount: 0, onTimeRate: 0 } }, meta };
         }
 
-        // Group by customer
-        const byCustomer = payments.reduce((acc, p) => {
-            if (!acc[p.customer_id]) acc[p.customer_id] = [];
-            acc[p.customer_id].push(p);
+        const byCustomer = withCustomer.reduce((acc, p) => {
+            const id = String(p.invoices.customer_id);
+            (acc[id] ||= []).push(p);
             return acc;
         }, {});
 
-        // Get customer names
         const customerIds = Object.keys(byCustomer);
-        const { data: customers } = await supabase
+        const { data: customers, error } = await supabase
             .from('customers')
             .select('id, name')
             .in('id', customerIds)
             .eq('organization_id', organizationId);
-
+        if (error) throw error;
         const nameMap = (customers || []).reduce((acc, c) => { acc[c.id] = c.name; return acc; }, {});
 
         const patterns = customerIds.map(customerId => {
             const pmts = byCustomer[customerId];
-            const totalPaid = pmts.reduce((s, p) => s.plus(p.amount || 0), toDecimal(0));
-            const count = pmts.length;
-            const avgAmount = count > 0 ? totalPaid.div(count) : toDecimal(0);
-
-            // Classify payment frequency
-            const dates = pmts.map(p => new Date(p.date || p.created_at)).sort((a, b) => a - b);
-            const gaps = [];
-            for (let i = 1; i < dates.length; i++) {
-                gaps.push((dates[i] - dates[i - 1]) / (1000 * 60 * 60 * 24));
-            }
-            const avgGapDays = gaps.length > 0 ? Math.round(gaps.reduce((s, g) => s + g, 0) / gaps.length) : null;
-            const reliability = count >= 3 ? (avgGapDays <= 35 ? 'reliable' : avgGapDays <= 60 ? 'slow' : 'irregular') : 'insufficient_data';
+            const totalPaid = pmts.reduce((sum, p) => sum.plus(p.amount || 0), toDecimal(0));
+            const lateness = pmts.map(p => this._daysLate(p)).filter(d => d !== null);
+            const avgDaysLate = lateness.length ? Math.round(lateness.reduce((s, d) => s + d, 0) / lateness.length) : null;
+            const onTimeCount = lateness.filter(d => d <= ON_TIME_GRACE_DAYS).length;
+            const reliability = lateness.length < 2
+                ? 'insufficient_data'
+                : avgDaysLate <= ON_TIME_GRACE_DAYS ? 'reliable'
+                    : avgDaysLate <= 30 ? 'slow'
+                        : 'irregular';
+            const lastPaid = pmts.map(p => p.date || p.created_at).filter(Boolean).sort().pop() || null;
 
             return {
                 customerId,
-                name: nameMap[customerId] || 'Unknown',
+                name: nameMap[customerId] || pmts[0]?.invoices?.buyer?.name || 'Unknown',
                 totalPaid: totalPaid.toDecimalPlaces(0).toNumber(),
-                paymentCount: count,
-                avgPaymentAmount: avgAmount.toDecimalPlaces(0).toNumber(),
-                avgDaysBetweenPayments: avgGapDays,
+                paymentCount: pmts.length,
+                avgPaymentAmount: totalPaid.div(pmts.length).toDecimalPlaces(0).toNumber(),
+                avgDaysLate,
+                onTimePaymentRate: lateness.length ? Math.round((onTimeCount / lateness.length) * 100) : null,
                 reliability,
-                lastPaymentDate: dates[dates.length - 1]?.toISOString().slice(0, 10) || null
+                lastPaymentDate: lastPaid ? String(lastPaid).slice(0, 10) : null
             };
         }).sort((a, b) => b.totalPaid - a.totalPaid);
 
-        const latePayerCount = patterns.filter(p => p.reliability === 'slow' || p.reliability === 'irregular').length;
-        const reliableCount = patterns.filter(p => p.reliability === 'reliable').length;
-        const onTimeRate = patterns.length > 0 ? Math.round((reliableCount / patterns.length) * 100) : 0;
+        const scored = patterns.filter(p => p.reliability !== 'insufficient_data');
+        const latePayerCount = scored.filter(p => p.reliability === 'slow' || p.reliability === 'irregular').length;
+        const reliableCount = scored.filter(p => p.reliability === 'reliable').length;
 
         return {
             data: {
                 patterns: patterns.slice(0, 10),
+                reliabilityBasis: `Average days between invoice due date and payment date over the last ${PATTERN_LOOKBACK_DAYS} days; reliable = within ${ON_TIME_GRACE_DAYS} days of due date.`,
                 summary: {
                     totalCustomers: patterns.length,
+                    scoredCustomers: scored.length,
                     reliablePayerCount: reliableCount,
                     latePayerCount,
-                    onTimeRate,
+                    onTimeRate: scored.length ? Math.round((reliableCount / scored.length) * 100) : 0,
                     topPayer: patterns[0] || null
                 }
             },
-            meta: {
-                source: 'get_payment_patterns',
-                generated_at: new Date().toISOString(),
-                organization_id: organizationId,
-                domain: 'customers'
-            }
+            meta
         };
     }
 
-    async getCashFlowTrend(organizationId, query = '') {
+    async getCashFlowTrend(organizationId, query = '', context = {}) {
         const [payments, expenses] = await Promise.all([
-            aiReadModelService.getPaymentWorkspace(organizationId),
-            aiReadModelService.getExpenseWorkspace(organizationId)
+            this._read(context, 'getPaymentWorkspace', organizationId),
+            this._read(context, 'getExpenseWorkspace', organizationId)
         ]);
         const collectedByMonth = new Map((payments?.data?.monthlyCollected || []).map((row) => [row.period, row.amount]));
         const spentByMonth = new Map((expenses?.data?.monthlySpend || []).map((row) => [row.period, row.amount]));
@@ -462,8 +548,8 @@ class AIToolRegistryService {
         };
     }
 
-    async getProfitabilityAnalysis(organizationId) {
-        const snapshot = await aiReadModelService.getDashboardSnapshot(organizationId);
+    async getProfitabilityAnalysis(organizationId, context = {}) {
+        const snapshot = await this._read(context, 'getDashboardSnapshot', organizationId);
 
         const revenue = snapshot?.data?.stats?.total_revenue || 0;
         const totalExpenses = snapshot?.data?.stats?.total_expenses || 0;
@@ -484,40 +570,47 @@ class AIToolRegistryService {
         };
     }
 
-    async getCustomerPaymentHistory(organizationId, customerId) {
-        const { data: payments, error } = await supabase
-            .from('payments')
-            .select('*')
-            .eq('organization_id', organizationId)
-            .eq('customer_id', customerId)
-            .order('date', { ascending: false })
-            .limit(20);
+    async getCustomerPaymentHistory(organizationId, customerRef) {
+        const resolution = await this.resolveCustomer(organizationId, customerRef);
+        if (resolution.status !== 'found') {
+            return this._customerLookupFailure(resolution, organizationId, 'get_customer_payment_history');
+        }
+        const customer = resolution.customer;
+        const payments = (await this._getPaymentsWithInvoices(organizationId, { customerId: customer.id, sinceDays: 3650 })).slice(0, 20);
 
-        if (error) throw error;
-
-        const totalPaid = (payments || []).reduce((sum, p) => sum.plus(p.amount || 0), toDecimal(0));
-        const paymentCount = (payments || []).length;
-        const avgPayment = paymentCount > 0 ? totalPaid.div(paymentCount) : toDecimal(0);
+        const totalPaid = payments.reduce((sum, p) => sum.plus(p.amount || 0), toDecimal(0));
+        const lateness = payments.map(p => this._daysLate(p)).filter(d => d !== null);
 
         return {
             data: {
-                customerId,
-                payments: payments || [],
+                customerResolved: true,
+                customerId: customer.id,
+                customerName: customer.name,
+                payments: payments.map(p => ({
+                    id: p.id,
+                    amount: p.amount,
+                    date: p.date,
+                    invoiceNumber: p.invoices?.invoiceNumber || null,
+                    invoiceDueDate: p.invoices?.dueDate || null,
+                    daysLate: this._daysLate(p)
+                })),
                 totalPaid: totalPaid.toDecimalPlaces(2).toNumber(),
-                paymentCount,
-                averagePayment: avgPayment.toDecimalPlaces(2).toNumber()
+                paymentCount: payments.length,
+                averagePayment: payments.length ? totalPaid.div(payments.length).toDecimalPlaces(2).toNumber() : 0,
+                avgDaysLate: lateness.length ? Math.round(lateness.reduce((s, d) => s + d, 0) / lateness.length) : null
             },
             meta: {
-                source: 'payments',
+                source: 'payments+invoices',
                 generated_at: new Date().toISOString(),
                 organization_id: organizationId,
-                domain: 'customers'
+                domain: 'customers',
+                window: 'latest 20 completed payments'
             }
         };
     }
 
-    async getExpenseCategoryBreakdown(organizationId) {
-        const workspace = await aiReadModelService.getExpenseWorkspace(organizationId);
+    async getExpenseCategoryBreakdown(organizationId, context = {}) {
+        const workspace = await this._read(context, 'getExpenseWorkspace', organizationId);
         
         return {
             data: {
@@ -540,17 +633,9 @@ class AIToolRegistryService {
         };
     }
 
-    async getUpcomingDeadlines(organizationId) {
-        const workspace = await aiReadModelService.getComplianceWorkspace(organizationId);
-        
-        const today = new Date();
-        const thirtyDaysLater = new Date(today.getTime() + 30 * 24 * 60 * 60 * 1000);
-
-        const upcoming = (workspace?.data?.urgentTasks || []).filter(task => {
-            if (!task.due_date) return false;
-            const dueDate = new Date(task.due_date);
-            return dueDate >= today && dueDate <= thirtyDaysLater;
-        });
+    async getUpcomingDeadlines(organizationId, context = {}) {
+        const workspace = await this._read(context, 'getComplianceWorkspace', organizationId);
+        const upcoming = workspace?.data?.upcomingTasks || [];
 
         return {
             data: {
@@ -568,29 +653,33 @@ class AIToolRegistryService {
         };
     }
 
-    async getBusinessMetricsSummary(organizationId) {
-        const [snapshot, payments, expenses, invoices] = await Promise.all([
-            aiReadModelService.getDashboardSnapshot(organizationId),
-            aiReadModelService.getPaymentWorkspace(organizationId),
-            aiReadModelService.getExpenseWorkspace(organizationId),
-            aiReadModelService.getInvoiceWorkspace(organizationId)
+    async getBusinessMetricsSummary(organizationId, context = {}) {
+        const [snapshot, payments, invoices] = await Promise.all([
+            this._read(context, 'getDashboardSnapshot', organizationId),
+            this._read(context, 'getPaymentWorkspace', organizationId),
+            this._read(context, 'getInvoiceWorkspace', organizationId)
         ]);
 
-        const paidInvoiceTotalAllTime = snapshot?.data?.stats?.total_revenue || 0;
-        const recordedExpensesAllTime = snapshot?.data?.stats?.total_expenses || 0;
-        
+        const invoiceSummary = invoices?.data?.summary || {};
+        // Share of issued (non-draft) invoices that are fully paid.
+        const issuedCount = Math.max(0, (invoiceSummary.totalInvoices || 0) - (invoiceSummary.draftCount || 0));
+        const paidCount = invoiceSummary.paidCount || 0;
+
         return {
             data: {
+                metricScope: 'all_time',
                 profitAvailable: false,
-                paidInvoiceTotalAllTime,
-                recordedExpensesAllTime,
+                paidInvoiceTotalAllTime: snapshot?.data?.stats?.total_revenue || 0,
+                recordedExpensesAllTime: snapshot?.data?.stats?.total_expenses || 0,
                 profitUnavailableReason: 'A complete accounting ledger is not available.',
                 cashPosition: snapshot?.data?.safeToSpend?.cashBalanceAvailable
                     ? snapshot.data.safeToSpend.safeToSpend
                     : null,
-                collectionRate: invoices?.data?.summary?.paidCount || 0,
+                paidInvoiceCount: paidCount,
+                issuedInvoiceCount: issuedCount,
+                invoiceCollectionRatePercent: issuedCount > 0 ? Math.round((paidCount / issuedCount) * 100) : null,
                 pendingPayments: payments?.data?.summary?.pendingCount || 0,
-                overdueInvoices: invoices?.data?.summary?.overdueCount || 0,
+                overdueInvoices: invoiceSummary.overdueCount || 0,
                 totalCustomers: snapshot?.data?.stats?.total_customers || 0
             },
             meta: {

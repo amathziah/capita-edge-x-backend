@@ -51,6 +51,8 @@ router.get('/ai/budget', metaLimiter, asyncHandler(aiController.getBudget)); // 
 // Smart Collections
 router.post('/ai/collections/generate-draft', aiLimiter, asyncHandler(aiController.generateCollectionDraft));
 router.post('/ai/collections/send', aiLimiter, asyncHandler(aiController.sendCollectionReminder));
+// Executes the approval-gated send step of the collections_sweep skill
+router.post('/ai/skills/collections_sweep/send', aiLimiter, asyncHandler(aiController.sendCollectionSweep));
 
 // Legacy /negotiate-settlement route (called from client/src/services/dataService.ts)
 router.post('/negotiate-settlement', aiLimiter, asyncHandler(aiController.negotiateSettlement));

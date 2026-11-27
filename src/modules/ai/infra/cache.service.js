@@ -4,8 +4,9 @@
  * Multi-layer caching for AI responses:
  * - In-memory LRU cache for fast access
  * - Database persistence for session continuity
- * - Cache invalidation strategies
- * - Query normalization
+ *
+ * Only context-free conversational answers are cached (see orchestrator),
+ * because tool-backed answers go stale as soon as data changes.
  */
 
 import { supabase } from '../../../core/database/supabase.js';
@@ -43,31 +44,6 @@ class AICachingService {
             : '';
         const queryKey = crypto.createHash('sha256').update(normalizedId).digest('hex');
         return `${type}:${organizationId}:${contextKey}:${queryKey}`;
-    }
-
-    /**
-     * Simple hash function for cache keys
-     */
-    hashString(str) {
-        let hash = 0;
-        for (let i = 0; i < str.length; i++) {
-            const char = str.charCodeAt(i);
-            hash = ((hash << 5) - hash) + char;
-            hash = hash & hash;
-        }
-        return Math.abs(hash).toString(36);
-    }
-
-    /**
-     * Normalize query for caching
-     */
-    normalizeQuery(query) {
-        return String(query || '')
-            .toLowerCase()
-            .trim()
-            .replace(/\s+/g, ' ')
-            .replace(/[^\w\s]/g, '')
-            .slice(0, 200);
     }
 
     /**
@@ -194,30 +170,6 @@ class AICachingService {
     }
 
     /**
-     * Invalidate cache for an organization
-     */
-    async invalidate(organizationId, pattern = null) {
-        // Clear memory cache
-        for (const [key] of this.memoryCache) {
-            if (key.includes(organizationId)) {
-                this.memoryCache.delete(key);
-            }
-        }
-
-        // Optionally clear database cache
-        if (pattern) {
-            try {
-                await supabase
-                    .from('ai_cache')
-                    .delete()
-                    .like('cache_key', `${pattern}:${organizationId}%`);
-            } catch (e) {
-                // Ignore
-            }
-        }
-    }
-
-    /**
      * Get cache statistics
      */
     getStats() {
@@ -231,38 +183,6 @@ class AICachingService {
             hitRate: hitRate.toFixed(2) + '%',
             ttl: this.CACHE_TTL
         };
-    }
-
-    /**
-     * Preload cache for common queries
-     */
-    async preload(organizationId, queries) {
-        for (const { type, query } of queries) {
-            await this.get(type, organizationId, query);
-        }
-    }
-
-    /**
-     * Clean up expired cache entries
-     */
-    async cleanup() {
-        // Clean memory
-        const now = Date.now();
-        for (const [key, entry] of this.memoryCache) {
-            if (now > entry.expiresAt) {
-                this.memoryCache.delete(key);
-            }
-        }
-
-        // Clean database (keep last 24 hours)
-        try {
-            await supabase
-                .from('ai_cache')
-                .delete()
-                .lt('expires_at', new Date().toISOString());
-        } catch (e) {
-            // Ignore
-        }
     }
 }
 

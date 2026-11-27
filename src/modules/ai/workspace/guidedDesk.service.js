@@ -119,153 +119,57 @@ const FULL_DESK_CONFIG = {
     }
 };
 
-let DESK_CONFIG = FREELANCER_DESK_CONFIG;
+/**
+ * Desk config is chosen per request from the organization's business type.
+ * Freelancers ('solopreneur') get simplified labels for the domains they use
+ * most; every other domain falls back to the full desk so tool results for
+ * compliance/customers can always be rendered.
+ */
+const resolveDeskConfig = (businessType) => (
+    businessType === 'solopreneur'
+        ? { ...FULL_DESK_CONFIG, ...FREELANCER_DESK_CONFIG }
+        : FULL_DESK_CONFIG
+);
 
 class AIGuidedDeskService {
-    setBusinessType(businessType = 'solopreneur') {
-        const isFreelancer = businessType === 'solopreneur';
-        DESK_CONFIG = isFreelancer ? FREELANCER_DESK_CONFIG : FULL_DESK_CONFIG;
-    }
-
     getSupportedDomains() {
-        return Object.keys(DESK_CONFIG);
+        return Object.keys(FULL_DESK_CONFIG);
     }
 
     isSupportedDomain(domain = '') {
-        return Boolean(DESK_CONFIG[String(domain || '').toLowerCase()]);
+        return Boolean(FULL_DESK_CONFIG[String(domain || '').toLowerCase()]);
     }
 
-    getDesk(domain = '') {
-        return DESK_CONFIG[String(domain || '').toLowerCase()] || null;
+    getDesk(domain = '', businessType = 'solopreneur') {
+        return resolveDeskConfig(businessType)[String(domain || '').toLowerCase()] || null;
     }
 
-    getChoices(preferredDomain = null) {
-        const supportedDomains = this.getSupportedDomains();
-        const ordered = preferredDomain && supportedDomains.includes(preferredDomain)
-            ? [preferredDomain, ...supportedDomains.filter((domain) => domain !== preferredDomain)]
-            : supportedDomains;
-
-        return ordered.map((domain) => {
-            const desk = this.getDesk(domain);
-            return {
-                id: domain,
-                domain,
-                label: desk.label,
-                shortLabel: desk.shortLabel,
-                specialistLabel: desk.specialistLabel,
-                component: desk.component,
-                description: desk.description,
-                recommended: domain === preferredDomain,
-                defaultView: desk.views[0]?.id || 'overview',
-                views: desk.views,
-                steps: this._getChoiceSteps(domain),
-                actions: this._getDomainActions(domain)
-            };
-        });
-    }
-
-    buildGuidedChoiceResponse(query = '', execution = {}) {
-        const preferredDomain = this._resolvePreferredDomain(query, execution.primaryDomain);
-        const preferredDesk = preferredDomain ? this.getDesk(preferredDomain) : null;
-
-        const promptTitle = preferredDesk
-            ? `Open ${preferredDesk.label}`
-            : 'What would you like to check?';
-        const promptDescription = preferredDesk
-            ? `${preferredDesk.promptDescription}`
-            : 'Pick one to see your live numbers.';
-        const text = preferredDesk
-            ? `Opening ${preferredDesk.label}...`
-            : 'Pick an area to see your numbers.';
-
-        return {
-            text,
-            action: null,
-            provider: 'system:guided_router',
-            usage: null,
-            data: {
-                type: 'guided_choice',
-                interactionMode: 'guided_choice',
-                promptTitle,
-                promptDescription,
-                promptSteps: preferredDomain ? this._getChoiceSteps(preferredDomain) : this._getFrontDeskSteps(),
-                capabilitySummary: this._getCapabilitySummary(),
-                recommendedDomain: preferredDomain,
-                supportedDomains: this.getSupportedDomains(),
-                choices: this.getChoices(preferredDomain),
-                intent: execution.intent || null,
-                domain: preferredDomain || null,
-                specialistLabel: preferredDesk?.specialistLabel || 'Capita',
-                provenance: []
-            }
-        };
-    }
-
-    _resolvePreferredDomain(query = '', primaryDomain = null) {
-        if (this.isSupportedDomain(primaryDomain)) {
-            return primaryDomain;
-        }
-
-        const lowerQuery = String(query || '').toLowerCase();
-
-        if (lowerQuery.includes('invoice') || lowerQuery.includes('paid') || lowerQuery.includes('receivable') || lowerQuery.includes('collection') || lowerQuery.includes('overdue') || lowerQuery.includes('client')) {
-            return 'invoices';
-        }
-
-        if (lowerQuery.includes('payment') || lowerQuery.includes('received') || lowerQuery.includes('money in') || lowerQuery.includes('cash') || lowerQuery.includes('receipt')) {
-            return 'payments';
-        }
-
-        if (lowerQuery.includes('expense') || lowerQuery.includes('spent') || lowerQuery.includes('cost') || lowerQuery.includes('vendor')) {
-            return 'expenses';
-        }
-
-        return null;
-    }
-
-    _shouldShowCapabilitySummary(query = '', intent = null, preferredDomain = null) {
-        if (preferredDomain) return false;
-
-        const lowerQuery = String(query || '').toLowerCase();
-        const includesAny = (tokens = []) => tokens.some((token) => lowerQuery.includes(token));
-
-        if (intent === 'conversational' && includesAny([
-            'what can you do',
-            'things you can do',
-            'capabilities',
-            'how can you help',
-            'what do you do here',
-            'help me here'
-        ])) {
-            return true;
-        }
-
-        return includesAny([
-            'what can you do',
-            'things you can do',
-            'capabilities',
-            'how can you help',
-            'what do you do here'
-        ]);
-    }
-
-    async getWorkspace(domain = '', organizationId, view = 'overview') {
-        const desk = this.getDesk(domain);
+    /**
+     * @param {object} [options]
+     * @param {string} [options.businessType] organization business type (selects desk labels)
+     * @param {(method: string, organizationId: string) => Promise<any>} [options.read]
+     *        read-model accessor; the orchestrator passes its per-request memoized reader
+     */
+    async getWorkspace(domain = '', organizationId, view = 'overview', { businessType = 'solopreneur', read = null } = {}) {
+        const desk = this.getDesk(domain, businessType);
         if (!desk) {
             throw new Error(`Unsupported AI workspace domain: ${domain}`);
         }
 
-        const workspaceLoader = ({
-            invoices: () => aiReadModelService.getInvoiceWorkspace(organizationId),
-            payments: () => aiReadModelService.getPaymentWorkspace(organizationId),
-            expenses: () => aiReadModelService.getExpenseWorkspace(organizationId),
-            compliance: () => aiReadModelService.getComplianceWorkspace(organizationId),
-            customers: () => aiReadModelService.getCustomerPortfolio(organizationId)
-        }[desk.domain]);
+        const loaderMethod = {
+            invoices: 'getInvoiceWorkspace',
+            payments: 'getPaymentWorkspace',
+            expenses: 'getExpenseWorkspace',
+            compliance: 'getComplianceWorkspace',
+            customers: 'getCustomerPortfolio'
+        }[desk.domain];
 
-        if (!workspaceLoader) {
+        if (!loaderMethod) {
             throw new Error(`No workspace loader configured for domain: ${desk.domain}`);
         }
+        const workspaceLoader = () => (read
+            ? read(loaderMethod, organizationId)
+            : aiReadModelService[loaderMethod](organizationId));
 
         const response = await workspaceLoader();
 
@@ -294,59 +198,6 @@ class AIGuidedDeskService {
                 label: desk.label
             }
         };
-    }
-
-    _getFrontDeskSteps() {
-        return [
-            'Pick an area to focus on.',
-            'See your live numbers.',
-            'Take action right away.'
-        ];
-    }
-
-    _getCapabilitySummary() {
-        return [
-            {
-                id: 'capability_invoices',
-                domain: 'invoices',
-                label: 'Get Paid',
-                summary: 'See overdue invoices and create new ones quickly.'
-            },
-            {
-                id: 'capability_payments',
-                domain: 'payments',
-                label: 'Money In',
-                summary: 'Check what payments you have received this month.'
-            },
-            {
-                id: 'capability_expenses',
-                domain: 'expenses',
-                label: 'Money Out',
-                summary: 'See where your money is going this month.'
-            }
-        ];
-    }
-
-    _getChoiceSteps(domain) {
-        switch (domain) {
-            case 'invoices':
-                return [
-                    'See who owes you money.',
-                    'Pick someone to follow up with.'
-                ];
-            case 'payments':
-                return [
-                    'See recent payments.',
-                    'Check this month total.'
-                ];
-            case 'expenses':
-                return [
-                    'See this month spending.',
-                    'Check top categories.'
-                ];
-            default:
-                return [];
-        }
     }
 
     _getDomainActions(domain) {
@@ -386,6 +237,27 @@ class AIGuidedDeskService {
                     summary: spendThisMonth > 0
                         ? `You've spent ${currency} ${spendThisMonth.toLocaleString()} this month.`
                         : 'No expenses recorded.',
+                    steps: [],
+                    selectedView
+                };
+            }
+            case 'compliance': {
+                const overdue = Number(data?.summary?.overdueCount || 0);
+                const dueThisWeek = Number(data?.summary?.dueThisWeekCount || 0);
+                return {
+                    title: 'Compliance',
+                    summary: overdue > 0
+                        ? `${overdue} compliance tasks are overdue${dueThisWeek ? ` and ${dueThisWeek} are due this week` : ''}.`
+                        : dueThisWeek > 0 ? `${dueThisWeek} compliance tasks are due this week.` : 'No compliance tasks are overdue or due this week.',
+                    steps: [],
+                    selectedView
+                };
+            }
+            case 'customers': {
+                const count = Array.isArray(data?.customers) ? data.customers.length : 0;
+                return {
+                    title: 'Customers',
+                    summary: count > 0 ? `${count} customers in your portfolio.` : 'No customer insights are available yet.',
                     steps: [],
                     selectedView
                 };

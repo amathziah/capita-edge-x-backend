@@ -1,160 +1,187 @@
 import { supabase } from '../../../core/database/supabase.js';
 import aiService from '../core/ai.service.js';
 import aiTraceService from '../infra/trace.service.js';
-import aiActionExecutorService from '../actions/executor.service.js';
+import aiActionExecutorService, { APPROVAL_REQUIRED_ACTIONS, escapeHtml } from '../actions/executor.service.js';
 import aiSemanticSearchService from '../search/semantic.service.js';
 import emailService from '../../../core/services/email.service.js';
+import { isCollectibleInvoice, resolveInvoiceStatus } from '../../invoices/invoiceStatus.service.js';
 import { APIError } from '../../../core/middleware/errorHandler.js';
 import {
-    AI_ACCESS_EXHAUSTED_MESSAGE,
-    calculateAICost,
     checkAICreditLimit,
-    getOrganizationSettings
+    getOrganizationSettings,
+    limitReachedPayload,
+    recordAIUsage,
+    withAICredit
 } from './shared.js';
 
-export const negotiateSettlement = async (req, res) => {
-    const invoiceId = req.body?.invoiceId || req.body?.id;
+const MAX_SUBJECT_LENGTH = 200;
+const MAX_BODY_LENGTH = 5000;
+const MAX_SWEEP_DRAFTS = 10;
 
-    const creditStatus = await checkAICreditLimit(req);
-    if (!creditStatus.allowed) {
-        return res.json({
-            error: 'AI access unavailable',
-            is_limit_reached: true,
-            text: AI_ACCESS_EXHAUSTED_MESSAGE,
-            provider: 'system:billing_gate'
-        });
-    }
-
+const loadInvoiceForAI = async (req, invoiceId) => {
+    if (!invoiceId) throw new APIError('invoiceId is required', 400);
     const { data: invoice, error } = await supabase
         .from('invoices')
         .select('*, customers(name, email)')
         .eq('id', invoiceId)
         .eq('organization_id', req.user.organizationId)
         .single();
-
     if (error || !invoice) throw new APIError('Invoice not found', 404);
+    return invoice;
+};
 
-    const cacheScope = `${req.user.organizationId}:${req.user.id}`;
-    const offer = await aiService.generateSettlementOffer(invoice, undefined, cacheScope);
-    const { tokens, cost } = calculateAICost(offer?.usage, 'gemini-2.5-flash');
+const validateEmailContent = (subject, body) => {
+    if (typeof subject !== 'string' || !subject.trim()) throw new APIError('Email subject is required', 400);
+    if (typeof body !== 'string' || !body.trim()) throw new APIError('Email body is required', 400);
+    if (subject.length > MAX_SUBJECT_LENGTH) throw new APIError(`Email subject must be at most ${MAX_SUBJECT_LENGTH} characters`, 400);
+    if (body.length > MAX_BODY_LENGTH) throw new APIError(`Email body must be at most ${MAX_BODY_LENGTH} characters`, 400);
+};
 
-    await supabase.from('ai_requests').insert([{
+/** Plain-text body → safe HTML (escaped, line breaks preserved). */
+const plainTextToHtml = (body) => `<html><body>${escapeHtml(body).replace(/\r?\n/g, '<br/>')}</body></html>`;
+
+/**
+ * Send one user-approved reminder email for an invoice and record it.
+ * Throws APIError for anything the user can fix (missing email, paid invoice).
+ */
+const sendApprovedReminder = async (req, invoice, { subject, body }, settingsBundle) => {
+    if (!isCollectibleInvoice(invoice)) {
+        throw new APIError(`Invoice ${invoice.invoiceNumber || invoice.id} is ${resolveInvoiceStatus(invoice)}; reminders are only sent for unpaid invoices.`, 400);
+    }
+    const recipientEmail = invoice.customers?.email || invoice.buyer?.email;
+    if (!recipientEmail) throw new APIError('Customer email not found', 400);
+
+    await emailService.sendCustomEmail(
+        recipientEmail,
+        subject.trim(),
+        plainTextToHtml(body),
+        settingsBundle?.raw || {}
+    );
+
+    const customerName = invoice.customers?.name || invoice.buyer?.name || 'customer';
+    const { error } = await supabase.from('notifications').insert([{
         organization_id: req.user.organizationId,
         user_id: req.user.id,
-        customer_id: invoice.customer_id,
-        model_name: 'gemini-2.5-flash',
-        total_tokens: tokens,
-        cost
+        type: 'reminder_sent',
+        message: `AI Collection reminder sent to ${customerName} for Invoice #${invoice.invoiceNumber}`,
+        metadata: { invoiceId: invoice.id, subject: subject.trim() }
     }]);
+    if (error) console.warn('[AI Collections] notification insert failed:', error.message);
 
+    return { recipientEmail, customerName };
+};
+
+export const negotiateSettlement = async (req, res) => {
+    const invoiceId = req.body?.invoiceId || req.body?.id;
+
+    const credit = await checkAICreditLimit(req);
+    if (!credit.allowed) return res.json(limitReachedPayload());
+
+    const offer = await withAICredit(req, credit, async () => {
+        const invoice = await loadInvoiceForAI(req, invoiceId);
+        const result = await aiService.generateSettlementOffer(invoice, undefined, `${req.user.organizationId}:${req.user.id}`);
+        await recordAIUsage(req, result, { customerId: invoice.customer_id });
+        return result;
+    });
     res.json(offer);
 };
 
 export const processCommand = async (req, res) => {
     const { command } = req.body;
-
-    const creditStatus = await checkAICreditLimit(req);
-    if (!creditStatus.allowed) {
-        return res.json({
-            error: 'AI access unavailable',
-            is_limit_reached: true,
-            text: AI_ACCESS_EXHAUSTED_MESSAGE,
-            provider: 'system:billing_gate'
-        });
-    }
-
     if (!command) throw new APIError('Command text required', 400);
 
-    const action = await aiService.parseCommand(command, `${req.user.organizationId}:${req.user.id}`);
-    const { tokens, cost } = calculateAICost(action.usage, 'gemini-2.5-flash');
+    const credit = await checkAICreditLimit(req);
+    if (!credit.allowed) return res.json(limitReachedPayload());
 
-    await supabase.from('ai_requests').insert([{
-        organization_id: req.user.organizationId,
-        user_id: req.user.id,
-        model_name: 'gemini-2.5-flash',
-        total_tokens: tokens,
-        cost
-    }]);
-
+    const action = await withAICredit(req, credit, () =>
+        aiService.parseCommand(command, `${req.user.organizationId}:${req.user.id}`));
+    await recordAIUsage(req, action);
     res.json(action);
 };
 
 export const generateCollectionDraft = async (req, res) => {
     const { invoiceId, forceAggressive } = req.body;
 
-    const creditStatus = await checkAICreditLimit(req);
-    if (!creditStatus.allowed) {
-        return res.json({
-            error: 'AI access unavailable',
-            is_limit_reached: true,
-            text: AI_ACCESS_EXHAUSTED_MESSAGE,
-            provider: 'system:billing_gate'
-        });
-    }
+    const credit = await checkAICreditLimit(req);
+    if (!credit.allowed) return res.json(limitReachedPayload());
 
-    const { data: invoice, error } = await supabase
-        .from('invoices')
-        .select(`
-            *,
-            customers (name, email)
-        `)
-        .eq('id', invoiceId)
-        .eq('organization_id', req.user.organizationId)
-        .single();
-
-    if (error || !invoice) throw new APIError('Invoice not found', 404);
-
-    const draft = await aiService.generateCollectionDraft(invoice, 'INR', forceAggressive, `${req.user.organizationId}:${req.user.id}`);
-    const { tokens, cost } = calculateAICost(draft.usage, 'gemini-2.5-flash');
-
-    await supabase.from('ai_requests').insert([{
-        organization_id: req.user.organizationId,
-        user_id: req.user.id,
-        customer_id: invoice.customer_id,
-        model_name: 'gemini-2.5-flash',
-        total_tokens: tokens,
-        cost
-    }]);
-
+    const draft = await withAICredit(req, credit, async () => {
+        const invoice = await loadInvoiceForAI(req, invoiceId);
+        const result = await aiService.generateCollectionDraft(invoice, 'INR', forceAggressive, `${req.user.organizationId}:${req.user.id}`);
+        await recordAIUsage(req, result, { customerId: invoice.customer_id });
+        return result;
+    });
     res.json(draft);
 };
 
 export const sendCollectionReminder = async (req, res) => {
-    const { invoiceId, subject, body } = req.body;
+    const { invoiceId, subject, body } = req.body || {};
     if (req.body?.approved !== true) {
         throw new APIError('Explicit user approval is required before sending a collection reminder', 400);
     }
+    validateEmailContent(subject, body);
 
-    const [
-        { data: invoice, error: invError },
-        settingsBundle
-    ] = await Promise.all([
-        supabase.from('invoices').select('*, customers(email, name)').eq('id', invoiceId).eq('organization_id', req.user.organizationId).single(),
+    const [invoice, settingsBundle] = await Promise.all([
+        loadInvoiceForAI(req, invoiceId),
         getOrganizationSettings(req.user.organizationId)
     ]);
-
-    if (invError || !invoice) throw new APIError('Invoice not found', 404);
-
-    const recipientEmail = invoice.customers?.email;
-    if (!recipientEmail) throw new APIError('Customer email not found', 400);
-
-    const htmlBody = body.replace(/\n/g, '<br/>');
-    await emailService.sendCustomEmail(
-        recipientEmail,
-        subject,
-        `<html><body>${htmlBody}</body></html>`,
-        settingsBundle?.raw || {}
-    );
-
-    await supabase.from('notifications').insert([{
-        organization_id: req.user.organizationId,
-        user_id: req.user.id,
-        type: 'reminder_sent',
-        message: `AI Collection reminder sent to ${invoice.customers.name} for Invoice #${invoice.invoiceNumber}`,
-        metadata: { invoiceId, subject }
-    }]);
+    await sendApprovedReminder(req, invoice, { subject, body }, settingsBundle);
 
     res.json({ success: true, sentAt: new Date().toISOString() });
+};
+
+/**
+ * Executes the `send_reminders` step of the collections_sweep skill for the
+ * drafts the user approved. Each draft is re-validated against the database
+ * (invoice belongs to the org and is still unpaid) — the client only chooses
+ * which drafts to send and may edit their text.
+ */
+export const sendCollectionSweep = async (req, res) => {
+    if (req.body?.approved !== true) {
+        throw new APIError('Explicit user approval is required before sending reminders', 400);
+    }
+    const drafts = Array.isArray(req.body?.drafts) ? req.body.drafts : [];
+    if (drafts.length === 0) throw new APIError('At least one approved draft is required', 400);
+    if (drafts.length > MAX_SWEEP_DRAFTS) throw new APIError(`At most ${MAX_SWEEP_DRAFTS} reminders can be sent at once`, 400);
+
+    const settingsBundle = await getOrganizationSettings(req.user.organizationId);
+    const results = [];
+    // Sequential on purpose: keeps us inside email-provider rate limits and
+    // makes per-draft failures independent.
+    for (const draft of drafts) {
+        const draftId = draft?.id || null;
+        try {
+            const subject = draft?.subject;
+            const body = draft?.message ?? draft?.body;
+            validateEmailContent(subject, body);
+            const invoice = await loadInvoiceForAI(req, draft?.invoiceId);
+            const sent = await sendApprovedReminder(req, invoice, { subject, body }, settingsBundle);
+            results.push({ draftId, invoiceId: invoice.id, status: 'sent', recipient: sent.recipientEmail });
+        } catch (error) {
+            results.push({ draftId, invoiceId: draft?.invoiceId || null, status: 'failed', error: error.message || 'Could not send reminder' });
+        }
+    }
+
+    const sentCount = results.filter(r => r.status === 'sent').length;
+    if (req.body?.traceId) {
+        aiTraceService.log({
+            traceId: req.body.traceId,
+            organizationId: req.user.organizationId,
+            userId: req.user.id,
+            stage: 'final',
+            toolId: 'skill:collections_sweep:send_reminders',
+            input: { draftCount: drafts.length },
+            output: { sentCount, results }
+        }).catch(() => {});
+    }
+
+    res.json({
+        success: sentCount === drafts.length,
+        sentCount,
+        failedCount: drafts.length - sentCount,
+        results,
+        sentAt: new Date().toISOString()
+    });
 };
 
 export const getBudget = async (req, res) => {
@@ -187,8 +214,7 @@ export const reindexKnowledge = async (req, res) => {
 export const executeAction = async (req, res) => {
     const action = req.body?.action;
     if (!action?.type) throw new APIError('Action type is required', 400);
-    if (['create_customer', 'create_invoice_draft', 'send_reminder'].includes(action.type)
-        && req.body?.approved !== true) {
+    if (APPROVAL_REQUIRED_ACTIONS.includes(action.type) && req.body?.approved !== true) {
         throw new APIError('Explicit user approval is required before executing this action', 400);
     }
 

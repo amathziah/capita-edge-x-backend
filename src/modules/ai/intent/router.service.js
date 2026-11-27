@@ -1,5 +1,5 @@
 import aiService from '../core/ai.service.js';
-import { MODEL_FALLBACK_CHAIN } from '../infra/modelRouter.service.js';
+import { chainStartingWith } from '../infra/modelRouter.service.js';
 import aiSkillRegistryService from '../skills/skillRegistry.service.js';
 
 /**
@@ -112,7 +112,7 @@ Reply with ONLY a JSON object, no markdown, no commentary:
         }
 
         const prompt = this._buildPrompt(query, context);
-        const fallbackChain = ['gemini-2.5-flash-lite', ...MODEL_FALLBACK_CHAIN.filter(m => m !== 'gemini-2.5-flash-lite')];
+        const fallbackChain = chainStartingWith('gemini-2.5-flash-lite');
 
         for (const modelName of fallbackChain) {
             try {
@@ -138,10 +138,11 @@ Reply with ONLY a JSON object, no markdown, no commentary:
                     suggestedSkill: skillId,
                     confidence: Number.isFinite(confidence) ? Math.max(0, Math.min(1, confidence)) : 0.5,
                     reasoning: String(parsed.reasoning || '').slice(0, 80),
-                    source: `model:${modelName}`
+                    source: `model:${modelName}`,
+                    usage: result?.response?.usageMetadata || null
                 };
             } catch (err) {
-                if (this.runtime.isRetryable(err)) continue;
+                if (this.runtime.isRetryable(err, modelName)) continue;
                 break;
             }
         }

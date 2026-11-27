@@ -1,4 +1,4 @@
- import { supabase } from '../../../core/database/supabase.js';
+import { supabase } from '../../../core/database/supabase.js';
 import { toDecimal } from '../../../core/lib/financialMath.js';
 import analyticsService from '../../analytics/analytics.service.js';
 import { mapConfigToFrontend } from '../../../core/utils/configUtils.js';
@@ -10,6 +10,8 @@ import {
 } from '../../invoices/invoiceStatus.service.js';
 
 const PAGE_SIZE = 1000;
+const ORG_CONTEXT_TTL_MS = 5000;
+const ORG_CONTEXT_CACHE = new Map();
 
 function getMonthKey(date) {
     return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
@@ -51,7 +53,21 @@ class AIReadModelService {
         }
     }
 
+    /**
+     * Every workspace loader needs currency/settings, and one chat turn can run
+     * several loaders in parallel. Share the lookup for a few seconds.
+     */
     async getOrganizationContext(organizationId) {
+        const cached = ORG_CONTEXT_CACHE.get(organizationId);
+        if (cached && cached.expiresAt > Date.now()) return cached.promise;
+        const promise = this._loadOrganizationContext(organizationId);
+        ORG_CONTEXT_CACHE.set(organizationId, { promise, expiresAt: Date.now() + ORG_CONTEXT_TTL_MS });
+        promise.catch(() => ORG_CONTEXT_CACHE.delete(organizationId));
+        if (ORG_CONTEXT_CACHE.size > 1000) ORG_CONTEXT_CACHE.delete(ORG_CONTEXT_CACHE.keys().next().value);
+        return promise;
+    }
+
+    async _loadOrganizationContext(organizationId) {
         const { data: config, error } = await supabase
             .from('organization_configs')
             .select('*')
@@ -127,93 +143,6 @@ class AIReadModelService {
                 organization_id: organizationId,
                 currency,
                 settings
-            }
-        };
-    }
-
-    async getBusinessAdvisorContext(organizationId, query = '') {
-        const lowerQuery = String(query || '').toLowerCase();
-        const includesAny = (tokens = []) => tokens.some((token) => lowerQuery.includes(token));
-        const asksRecent = includesAny(['recent', 'recently', 'latest', 'this week', 'last week', 'what happened']);
-        const needsInvoices = includesAny([
-            'invoice', 'invoices', 'receivable', 'receivables', 'collections', 'overdue', 'customer owes'
-        ]);
-        const needsPayments = includesAny([
-            'payment', 'payments', 'collections', 'cash in', 'received', 'receipt'
-        ]);
-        const needsExpenses = includesAny([
-            'expense', 'expenses', 'spend', 'spending', 'cost', 'burn', 'vendor'
-        ]);
-        const needsCompliance = includesAny([
-            'compliance', 'gst', 'tds', 'tax', 'filing', 'deadline', 'return'
-        ]);
-        const asksBroadBusiness = includesAny([
-            'business', 'finance', 'financial', 'focus', 'priority', 'priorities', 'improve',
-            'improvement', 'optimize', 'optimise', 'best move', 'how are we doing',
-            'how is the business doing', 'biggest risk', 'growth', 'profit', 'runway',
-            'cash flow', 'cashflow', 'safe to spend', 'margin', 'overview'
-        ]);
-
-        const includeSnapshot = asksBroadBusiness || includesAny([
-            'cash flow', 'cashflow', 'safe to spend', 'runway', 'liquidity',
-            'business health', 'how are we doing', 'how is the business doing',
-            'overall', 'summary', 'full picture', 'overview', 'best move', 'priority'
-        ]);
-        const includeInvoices = asksBroadBusiness || needsInvoices;
-        const includePayments = asksBroadBusiness || needsPayments;
-        const includeExpenses = asksBroadBusiness || needsExpenses;
-        const includeCompliance = asksBroadBusiness || needsCompliance;
-        const includeRecentActivity = asksRecent || asksBroadBusiness;
-
-        const [
-            organization,
-            snapshot,
-            recentActivity,
-            invoices,
-            payments,
-            expenses,
-            compliance
-        ] = await Promise.all([
-            this.getOrganizationContext(organizationId),
-            includeSnapshot ? this.getDashboardSnapshot(organizationId).catch(() => null) : Promise.resolve(null),
-            includeRecentActivity ? this.getRecentActivity(organizationId).catch(() => null) : Promise.resolve(null),
-            includeInvoices ? this.getInvoiceWorkspace(organizationId).catch(() => null) : Promise.resolve(null),
-            includePayments ? this.getPaymentWorkspace(organizationId).catch(() => null) : Promise.resolve(null),
-            includeExpenses ? this.getExpenseWorkspace(organizationId).catch(() => null) : Promise.resolve(null),
-            includeCompliance ? this.getComplianceWorkspace(organizationId).catch(() => null) : Promise.resolve(null)
-        ]);
-
-        return {
-            data: {
-                queryProfile: {
-                    asksBroadBusiness,
-                    asksRecent,
-                    includeSnapshot,
-                    includeInvoices,
-                    includePayments,
-                    includeExpenses,
-                    includeCompliance,
-                    includeRecentActivity
-                },
-                business: {
-                    name: organization.businessName,
-                    type: organization.businessType,
-                    currency: organization.currency,
-                    planTier: organization.planTier
-                },
-                snapshot: snapshot?.data || null,
-                recentActivity: recentActivity?.data || null,
-                invoices: invoices?.data || null,
-                payments: payments?.data || null,
-                expenses: expenses?.data || null,
-                compliance: compliance?.data || null
-            },
-            meta: {
-                source: 'aiReadModel.getBusinessAdvisorContext',
-                generated_at: new Date().toISOString(),
-                organization_id: organizationId,
-                currency: organization.currency,
-                domain: 'business_advisor'
             }
         };
     }
@@ -563,20 +492,16 @@ class AIReadModelService {
     }
 
     async getComplianceWorkspace(organizationId) {
-        const { data: tasks, error } = await supabase
-            .from('compliance_tasks')
-            .select('*')
-            .eq('organization_id', organizationId)
-            .order('due_date', { ascending: true })
-            .limit(50);
-
-        if (error) throw error;
+        const rawTasks = await this.getAllOrganizationRows('compliance_tasks', organizationId);
+        const dueTime = (task) => (task.due_date ? new Date(task.due_date).getTime() : Number.POSITIVE_INFINITY);
+        const tasks = [...rawTasks].sort((a, b) => dueTime(a) - dueTime(b));
 
         const today = new Date();
         const endOfWeek = new Date(today);
         endOfWeek.setDate(today.getDate() + 7);
+        const endOfMonthWindow = new Date(today.getTime() + 30 * 24 * 60 * 60 * 1000);
 
-        const normalizedTasks = (tasks || []).map((task) => {
+        const normalizedTasks = tasks.map((task) => {
             const dueDate = task.due_date || null;
             const due = dueDate ? new Date(dueDate) : null;
             const normalizedStatus = task.status === 'pending' && due && due < today
@@ -610,7 +535,13 @@ class AIReadModelService {
                     const due = new Date(task.due_date);
                     return due >= today && due <= endOfWeek;
                 }).slice(0, 5),
-                recentTasks: normalizedTasks.slice(0, 5)
+                recentTasks: normalizedTasks.slice(0, 5),
+                // Full (uncapped) list of open tasks due in the next 30 days.
+                upcomingTasks: normalizedTasks.filter((task) => {
+                    if (!task.due_date || task.status === 'completed') return false;
+                    const due = new Date(task.due_date);
+                    return due >= today && due <= endOfMonthWindow;
+                })
             },
             meta: {
                 source: 'compliance_tasks',
@@ -658,38 +589,6 @@ class AIReadModelService {
                 organization_id: organizationId,
                 currency,
                 customer_id: customerId
-            }
-        };
-    }
-
-    async getBusinessKnowledge(organizationId, query = '') {
-        const lowerQuery = String(query || '').toLowerCase();
-        
-        // Simple keyword-based search for now
-        const { data: knowledge, error } = await supabase
-            .from('business_knowledge')
-            .select('*')
-            .eq('organization_id', organizationId);
-
-        if (error) throw error;
-
-        // Simple filtering based on query tokens
-        const tokens = lowerQuery.split(/\s+/).filter(t => t.length > 3);
-        const filtered = (knowledge || []).filter(item => {
-            if (!tokens.length) return true;
-            const text = `${item.title} ${item.category} ${item.content} ${(item.tags || []).join(' ')}`.toLowerCase();
-            return tokens.some(token => text.includes(token));
-        });
-
-        return {
-            data: {
-                results: filtered.slice(0, 5),
-                total: filtered.length
-            },
-            meta: {
-                source: 'business_knowledge',
-                query: lowerQuery,
-                generated_at: new Date().toISOString()
             }
         };
     }

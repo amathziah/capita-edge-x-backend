@@ -311,6 +311,15 @@ class AIToolRegistryService {
         };
     }
 
+    /**
+     * The customer reference a tool call carries. The schema declares
+     * `customerId` (ID or name), but Gemini sometimes sends `customerName` or
+     * `name` instead (eval: facts.nimbus_history failed 5 of 6 runs this way).
+     */
+    _customerRef(args = {}, context = {}) {
+        return args.customerId || args.customerName || args.customer || args.name || context.customerId || null;
+    }
+
     async executeTool(toolId, context = {}, args = {}) {
         const organizationId = context.organizationId;
 
@@ -332,7 +341,7 @@ class AIToolRegistryService {
             case 'get_customer_insights':
                 return this._read(context, 'getCustomerPortfolio', organizationId);
             case 'get_customer_details': {
-                const resolution = await this.resolveCustomer(organizationId, args.customerId || context.customerId);
+                const resolution = await this.resolveCustomer(organizationId, this._customerRef(args, context));
                 if (resolution.status !== 'found') return this._customerLookupFailure(resolution, organizationId, 'get_customer_details');
                 return this._read(context, 'getCustomerDetail', organizationId, resolution.customer.id);
             }
@@ -348,7 +357,7 @@ class AIToolRegistryService {
             case 'get_profitability_analysis':
                 return this.getProfitabilityAnalysis(organizationId, context);
             case 'get_customer_payment_history':
-                return this.getCustomerPaymentHistory(organizationId, args.customerId);
+                return this.getCustomerPaymentHistory(organizationId, this._customerRef(args, context));
             case 'get_expense_category_breakdown':
                 return this.getExpenseCategoryBreakdown(organizationId, context);
             case 'get_upcoming_deadlines':

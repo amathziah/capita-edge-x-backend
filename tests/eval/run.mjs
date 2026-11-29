@@ -226,6 +226,7 @@ async function runCase(testCase, runIndex) {
         intent: result?.data?.intent || null,
         provider: result?.provider || null,
         toolsCalled,
+        toolArgs: record.toolCalls.map((t) => ({ tool: t.tool, args: t.args, ok: t.ok })),
         action,
         skill: skill ? { id: skill.id, status: skill.status, requiresApproval: skill.requiresApproval, drafts: (skill.drafts || []).length } : null,
         checks,

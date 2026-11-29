@@ -10,6 +10,7 @@ import aiSkillRegistryService from '../skills/skillRegistry.service.js';
 import aiCriticService from './critic.service.js';
 import { APPROVAL_REQUIRED_ACTIONS } from '../actions/executor.service.js';
 import { getResearchConfig, ablatedSwitches } from '../research/config.js';
+import aiMemoryService from '../memory/memory.service.js';
 
 /**
  * AI Orchestrator — agentic with intent router, skills, and critic.
@@ -409,6 +410,26 @@ ${groundingRules ? `GROUNDING RULES (a verifier checks every answer)
         return '';
     }
 
+    /**
+     * Long-term memories relevant to this request ([] when the memory switch
+     * is off, the org has none, or retrieval fails — memory never blocks).
+     */
+    async _recallMemories(query, context, options = {}) {
+        if (!getResearchConfig(context).memory) return [];
+        return aiMemoryService.recall({
+            organizationId: context.organizationId,
+            userId: context.user?.id || null,
+            query,
+            limit: 5,
+            ...options
+        });
+    }
+
+    /** What the UI needs to show "what I remembered" (no embeddings, no scores). */
+    _memorySummary(memories = []) {
+        return memories.map((m) => ({ id: m.id, kind: m.kind, scope: m.scope_type, content: m.content }));
+    }
+
     /** Critic pass, unless the critic is ablated for this request. */
     async _verify(args, context) {
         if (!getResearchConfig(context).critic) return { ok: true, skipped: true, reason: 'ablated' };
@@ -436,12 +457,21 @@ ${groundingRules ? `GROUNDING RULES (a verifier checks every answer)
         const plan = await aiSkillRegistryService.planSkill(skillId, skillContext);
         emit({ type: 'status', stage: 'skill', skillId, label: plan.label });
 
+        const usedMemories = new Map();
         const runners = {
             callTool: (toolName, args, ctx) => {
                 emit({ type: 'status', stage: 'tool', tools: [toolName] });
                 return this._runTool(toolName, args, ctx || skillContext, traceId);
             },
-            callLLM: (prompt, opts) => this._llmCall(prompt, opts, usageMeter)
+            callLLM: (prompt, opts) => this._llmCall(prompt, opts, usageMeter),
+            // null when the memory switch is off, so skills can tell "off" from "none found".
+            recallMemories: getResearchConfig(skillContext).memory
+                ? async (recallQuery, options) => {
+                    const found = await this._recallMemories(recallQuery, skillContext, options);
+                    found.forEach((m) => usedMemories.set(m.id, m));
+                    return found;
+                }
+                : null
         };
 
         const skillResult = await aiSkillRegistryService.executeSkill(skillId, plan, skillContext, runners);
@@ -481,7 +511,8 @@ ${groundingRules ? `GROUNDING RULES (a verifier checks every answer)
                 confidence: verdict.ok && grounded ? 'grounded' : (grounded ? 'grounded_warning' : 'general'),
                 toolsUsed: toolCalls.map(c => c.name),
                 provenance: toolCalls.map(c => ({ tool: c.name })),
-                critic: this._criticSummary(verdict)
+                critic: this._criticSummary(verdict),
+                ...(usedMemories.size ? { memories: this._memorySummary([...usedMemories.values()]) } : {})
             },
             budget: await aiService.getBudgetStatus(userId, orgId)
         };
@@ -581,7 +612,11 @@ ${groundingRules ? `GROUNDING RULES (a verifier checks every answer)
         await this._assertWithinPlan(orgId);
         this._assertEngineAvailable();
 
-        const systemInstruction = this.buildSystemPrompt(context);
+        const memories = await this._recallMemories(query, context);
+        if (memories.length) emit({ type: 'status', stage: 'memory', count: memories.length });
+        const systemInstruction = [this.buildSystemPrompt(context), aiMemoryService.formatForPrompt(memories)]
+            .filter(Boolean)
+            .join('\n\n');
         const tools = this.toolRegistry.getGeminiFunctionDeclarations();
         const history = this._historyToGeminiContents(context.history || []);
         const contents = [...history, { role: 'user', parts: [{ text: query }] }];
@@ -685,7 +720,8 @@ ${groundingRules ? `GROUNDING RULES (a verifier checks every answer)
                 domain: workspace?.domain || null,
                 toolsUsed: toolCalls.map(c => c.name),
                 provenance: toolCalls.map(c => ({ tool: c.name })),
-                critic: verdict.skipped ? null : this._criticSummary(verdict)
+                critic: verdict.skipped ? null : this._criticSummary(verdict),
+                ...(memories.length ? { memories: this._memorySummary(memories) } : {})
             },
             budget: await aiService.getBudgetStatus(userId, orgId)
         };
@@ -808,7 +844,7 @@ ${groundingRules ? `GROUNDING RULES (a verifier checks every answer)
 
         // Only cache context-free conversational answers. Tool-backed answers can
         // become stale as soon as invoices, payments, or expenses change.
-        if (intent?.intent === 'conversational' && !result.data?.grounded && !result.action && !ablations.length) {
+        if (intent?.intent === 'conversational' && !result.data?.grounded && !result.action && !ablations.length && !result.data?.memories) {
             const { streamed, ...cacheable } = result;
             aiCachingService.set('chat', context.organizationId, query, cacheable, {
                 persist: true,

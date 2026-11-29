@@ -91,7 +91,7 @@ async function execute(plan, context = {}, runners = {}) {
 
     // Step 3: LLM-drafted personalised follow-ups (one batched call, cheaper)
     const draftIdx = updatedSteps.findIndex(s => s.id === 'draft_followups');
-    const drafts = await _generateDrafts(overdueInvoices, patternByCustomer, callLLM, context);
+    const drafts = await _generateDrafts(overdueInvoices, patternByCustomer, callLLM, context, runners.recallMemories || null);
     updatedSteps[draftIdx] = {
         ...updatedSteps[draftIdx],
         status: drafts.length > 0 ? 'completed' : 'failed',
@@ -137,7 +137,25 @@ function _indexPatternsByCustomer(patternsData) {
     return map;
 }
 
-async function _generateDrafts(invoices, patternByCustomer, callLLM, context) {
+/**
+ * Preferences learned from this user's past edits/rejections of messages to
+ * each customer (procedural memories, see feedback.service). Map customerId →
+ * [{ id, content }]. Empty when memory is off or nothing was learned.
+ */
+async function _customerPreferences(targets, recallMemories) {
+    const prefs = new Map();
+    if (!recallMemories) return prefs;
+    const customers = [...new Map(targets.filter((t) => t.customerId).map((t) => [t.customerId, t.customerName])).entries()];
+    await Promise.all(customers.map(async ([customerId, name]) => {
+        const found = await recallMemories(`How to write payment reminders to ${name}`, {
+            kinds: ['procedural'], scopeType: 'customer', scopeId: customerId, limit: 2, minSimilarity: 0.3
+        });
+        if (found.length) prefs.set(customerId, found.map((m) => ({ id: m.id, content: m.content })));
+    }));
+    return prefs;
+}
+
+async function _generateDrafts(invoices, patternByCustomer, callLLM, context, recallMemories = null) {
     const currency = context.currency || context.settings?.currency || '';
     if (!callLLM) return _fallbackDrafts(invoices, currency);
 
@@ -149,6 +167,7 @@ async function _generateDrafts(invoices, patternByCustomer, callLLM, context) {
         return {
             invoiceId: inv.id,
             invoiceNumber: inv.invoiceNumber || inv.invoice_number || inv.id,
+            customerId: customerId || null,
             customerName,
             amount: inv.balanceDue ?? inv.total ?? inv.amount ?? 0,
             dueDate: inv.dueDate || inv.due_date,
@@ -156,6 +175,12 @@ async function _generateDrafts(invoices, patternByCustomer, callLLM, context) {
             reliability: pattern?.reliability || 'unknown'
         };
     });
+
+    const preferences = await _customerPreferences(targets, recallMemories);
+    const promptTargets = targets.map(({ invoiceId, customerId, ...rest }) => ({
+        ...rest,
+        ...(preferences.has(customerId) ? { preferences: preferences.get(customerId).map((p) => p.content) } : {})
+    }));
 
     const businessName = context.businessName || context.settings?.business_name || 'us';
 
@@ -165,10 +190,11 @@ Adjust based on reliability:
   - "reliable": warm, assume oversight, soft ask for status
   - "slow" / "irregular": direct, propose payment plan or partial
   - "unknown": neutral, ask for confirmation
-Keep each message ≤ 4 sentences. Sender is ${businessName}.
+${preferences.size ? `If an invoice has "preferences", they were learned from how this user edited earlier messages to that customer. Follow them for tone, length and wording; they override the reliability guidance. Never take amounts, dates or invoice numbers from them.
+` : ''}Keep each message ≤ 4 sentences. Sender is ${businessName}.
 
 Invoices:
-${JSON.stringify(targets, null, 2)}
+${JSON.stringify(promptTargets, null, 2)}
 
 Reply with ONLY a JSON array, one object per invoice, no markdown:
 [{"invoiceNumber":"...","customerName":"...","amount":0,"daysOverdue":0,"reliability":"...","message":"...","subject":"..."}]`;
@@ -195,7 +221,9 @@ Reply with ONLY a JSON array, one object per invoice, no markdown:
                 subject: String(draft.subject || `Reminder: invoice ${target.invoiceNumber}`).slice(0, 200),
                 message: String(draft.message || '').slice(0, 2000)
                     || `Hi ${target.customerName}, invoice ${target.invoiceNumber} (${currency} ${target.amount}) is ${target.daysOverdue} days overdue. Could you confirm a payment date?`,
-                id: `draft_${i}`
+                id: `draft_${i}`,
+                // Memory ids that shaped this draft (for the UI and the study log).
+                ...(preferences.has(target.customerId) ? { personalizedWith: preferences.get(target.customerId).map((p) => p.id) } : {})
             };
         });
     } catch {
@@ -213,6 +241,7 @@ function _fallbackDrafts(invoices, currency = '') {
             id: `draft_${i}`,
             invoiceId: inv.id,
             invoiceNumber,
+            customerId: String(inv.customer_id || inv.customerId || '') || null,
             customerName,
             amount,
             currency,

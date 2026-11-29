@@ -14,7 +14,7 @@ const CUSTOMER = '33333333-3333-4333-8333-333333333333';
 const quiet = { warn: () => {} };
 
 /** Chainable fake: records calls, answers rpc from a queue, insert returns an id. */
-function fakeDb({ rpcResults = [] } = {}) {
+function fakeDb({ rpcResults = [], count = 1 } = {}) {
     const calls = [];
     const queue = [...rpcResults];
     const builder = (table) => {
@@ -28,7 +28,9 @@ function fakeDb({ rpcResults = [] } = {}) {
             eq(col, val) { call.filters.push(['eq', col, val]); return self; },
             in(col, vals) { call.filters.push(['in', col, vals]); return self; },
             single() { return Promise.resolve({ data: { id: `${table}-new-id` }, error: null }); },
-            then(resolve, reject) { return Promise.resolve({ data: null, error: null }).then(resolve, reject); }
+            order() { return self; },
+            limit() { return self; },
+            then(resolve, reject) { return Promise.resolve({ data: [], count, error: null }).then(resolve, reject); }
         };
         return self;
     };
@@ -180,4 +182,94 @@ test('formatForPrompt labels memories as possibly outdated, never as data', () =
     assert.match(text, /may be outdated/);
     assert.match(text, /figures still come from tools/);
     assert.match(text, /\[procedural · customer\] Keep it warm with Acme/);
+});
+
+// ── wiring (phase 2) ─────────────────────────────────────────────────────────
+
+test('recall makes no embedding call when the org has no memories', async () => {
+    let embedded = 0;
+    const svc = new AIMemoryService({ db: fakeDb({ count: 0 }), embed: async (t) => { embedded += 1; return fakeEmbed(t); }, logger: quiet });
+    assert.deepEqual(await svc.recall({ organizationId: ORG, query: 'anything' }), []);
+    assert.equal(embedded, 0);
+});
+
+test('feedback without the original text keeps the client decision and no edit distance', () => {
+    const svc = new AIFeedbackService({ db: fakeDb(), memory: {}, logger: quiet });
+    const row = svc.normalise({ organizationId: ORG, subjectType: 'collection_draft', decision: 'approved', original: {}, final: { message: 'sent text' } });
+    assert.equal(row.decision, 'approved');
+    assert.equal(row.edit_distance, null);
+});
+
+test('orchestrator memory recall respects the memory switch', async () => {
+    const { default: orchestrator } = await import('../../src/modules/ai/core/orchestrator.service.js');
+    const { default: memory } = await import('../../src/modules/ai/memory/memory.service.js');
+    const original = memory.recall;
+    const calls = [];
+    memory.recall = async (args) => { calls.push(args); return [{ id: 'm1', kind: 'procedural', scope_type: 'customer', content: 'Keep it warm', similarity: 0.9 }]; };
+    try {
+        const ctx = { organizationId: ORG, user: { id: USER } };
+        const on = await orchestrator._recallMemories('chase Acme', ctx);
+        assert.equal(on.length, 1);
+        assert.equal(calls[0].organizationId, ORG);
+        assert.equal(calls[0].userId, USER);
+        assert.deepEqual(orchestrator._memorySummary(on), [{ id: 'm1', kind: 'procedural', scope: 'customer', content: 'Keep it warm' }]);
+        assert.deepEqual(await orchestrator._recallMemories('chase Acme', { ...ctx, research: { memory: false } }), []);
+        assert.equal(calls.length, 1, 'no recall when memory is off');
+    } finally {
+        memory.recall = original;
+    }
+});
+
+test('collections sweep puts learned customer preferences into the drafting prompt', async () => {
+    const { default: sweep } = await import('../../src/modules/ai/skills/collectionsSweep.skill.js');
+    const overdue = {
+        overdueInvoices: [
+            { id: 'inv-1', invoiceNumber: 'INV-1', customerId: CUSTOMER, buyer: { name: 'Acme' }, balanceDue: 500, daysOverdue: 40 },
+            { id: 'inv-2', invoiceNumber: 'INV-2', customerId: '44444444-4444-4444-8444-444444444444', buyer: { name: 'Bluefin' }, balanceDue: 300, daysOverdue: 12 }
+        ]
+    };
+    const run = async (recallMemories) => {
+        const prompts = [];
+        const runners = {
+            callTool: async (tool) => ({ ok: true, data: tool === 'get_overdue_invoices' ? overdue : { patterns: [] } }),
+            callLLM: async (prompt) => { prompts.push(prompt); return JSON.stringify([{ invoiceNumber: 'INV-1', subject: 's1', message: 'm1' }, { invoiceNumber: 'INV-2', subject: 's2', message: 'm2' }]); },
+            recallMemories
+        };
+        const plan = await sweep.plan({});
+        const result = await sweep.execute(plan, { currency: 'INR' }, runners);
+        return { prompt: prompts[0], drafts: result.drafts };
+    };
+
+    const recalled = [];
+    const withMemory = await run(async (query, opts) => {
+        recalled.push(opts.scopeId);
+        return opts.scopeId === CUSTOMER ? [{ id: 'mem-acme', content: 'When writing to Acme, keep it to two friendly sentences.' }] : [];
+    });
+    assert.equal(new Set(recalled).size, 2, 'one recall per customer');
+    assert.match(withMemory.prompt, /"preferences"/);
+    assert.match(withMemory.prompt, /keep it to two friendly sentences/);
+    assert.match(withMemory.prompt, /Never take amounts, dates or invoice numbers from them/);
+    assert.doesNotMatch(withMemory.prompt, new RegExp(CUSTOMER), 'internal ids stay out of the prompt');
+    assert.deepEqual(withMemory.drafts.find((d) => d.invoiceNumber === 'INV-1').personalizedWith, ['mem-acme']);
+    assert.equal(withMemory.drafts.find((d) => d.invoiceNumber === 'INV-2').personalizedWith, undefined);
+    assert.equal(withMemory.drafts[0].customerId, CUSTOMER);
+
+    const withoutMemory = await run(null);
+    assert.doesNotMatch(withoutMemory.prompt, /preferences/);
+});
+
+test('POST /ai/feedback: invalid events are a 400, valid ones are stored for the caller\'s org', async () => {
+    const { recordFeedback } = await import('../../src/modules/ai/controllers/research.controller.js');
+    const { getTable } = await import('./lib/fakeSupabase.mjs');
+    const res = () => ({ code: 200, body: null, status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; } });
+    const req = (body) => ({ body, user: { id: USER, organizationId: ORG } });
+
+    await assert.rejects(recordFeedback(req({ subjectType: 'answer', decision: 'loved' }), res()), (e) => e.statusCode === 400 || e.status === 400);
+
+    const out = res();
+    await recordFeedback(req({ subjectType: 'answer', decision: 'dismissed', organizationId: 'someone-else' }), out);
+    assert.equal(out.code, 201);
+    const row = getTable('ai_feedback_events').at(-1);
+    assert.equal(row.organization_id, ORG, 'org comes from the session, not the body');
+    assert.equal(row.decision, 'dismissed');
 });

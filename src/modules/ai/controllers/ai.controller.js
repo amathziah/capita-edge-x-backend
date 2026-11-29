@@ -29,3 +29,9 @@ export {
     getChatHistory,
     deleteChatHistory
 } from './history.controller.js';
+
+export {
+    recordFeedback,
+    listMemories,
+    deleteMemory
+} from './research.controller.js';

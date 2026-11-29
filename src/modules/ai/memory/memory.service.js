@@ -19,6 +19,7 @@ export const MEMORY_SCOPES = Object.freeze(['org', 'user', 'customer', 'vendor']
 const MAX_CONTENT = 2000;
 const DEDUPE_SIMILARITY = 0.95;   // a new memory this close to an old one reinforces it instead
 const DEFAULT_MIN_SIMILARITY = 0.55;
+const HAS_ANY_TTL_MS = 60_000;     // cache of "does this org have any memories?"
 
 const toVector = (values) => `[${values.join(',')}]`;
 const clamp01 = (n, fallback = 0.5) => (Number.isFinite(Number(n)) ? Math.min(1, Math.max(0, Number(n))) : fallback);
@@ -31,6 +32,42 @@ export class AIMemoryService {
             return vector;
         });
         this.logger = logger;
+        this.hasAnyCache = new Map();   // orgId → { value, expiresAt }
+    }
+
+    /**
+     * Cheap existence check so organizations without memories (most of them,
+     * and the eval fixture) never pay for a query embedding. Cached for 60 s;
+     * remember() invalidates it.
+     */
+    async hasAny(organizationId) {
+        const cached = this.hasAnyCache.get(organizationId);
+        if (cached && cached.expiresAt > Date.now()) return cached.value;
+        try {
+            const { count, error } = await this.db.from('ai_memories')
+                .select('id', { count: 'exact', head: true })
+                .eq('organization_id', organizationId);
+            if (error) throw error;
+            const value = Number(count || 0) > 0;
+            this.hasAnyCache.set(organizationId, { value, expiresAt: Date.now() + HAS_ANY_TTL_MS });
+            if (this.hasAnyCache.size > 5000) this.hasAnyCache.delete(this.hasAnyCache.keys().next().value);
+            return value;
+        } catch (error) {
+            this.logger.warn?.('[AI Memory] hasAny failed:', error?.message || error);
+            return false;
+        }
+    }
+
+    /** Memories visible to a user (theirs + org-wide), newest first. For the "what Capita remembers" view. */
+    async list(organizationId, userId = null, { limit = 100 } = {}) {
+        let query = this.db.from('ai_memories')
+            .select('id, kind, scope_type, scope_id, content, salience, source, created_at, updated_at, last_used_at, user_id')
+            .eq('organization_id', organizationId)
+            .order('updated_at', { ascending: false })
+            .limit(Math.min(Math.max(1, limit), 500));
+        const { data, error } = await query;
+        if (error) throw error;
+        return (data || []).filter((m) => !m.user_id || !userId || m.user_id === userId);
     }
 
     /**
@@ -82,6 +119,7 @@ export class AIMemoryService {
                 expires_at: expiresAt
             }]).select('id').single();
             if (error) throw error;
+            this.hasAnyCache.delete(organizationId);
             return { id: data?.id || null, status: 'created' };
         } catch (error) {
             this.logger.warn?.('[AI Memory] remember failed:', error?.message || error);
@@ -98,6 +136,7 @@ export class AIMemoryService {
     } = {}) {
         const text = String(query || '').trim();
         if (!organizationId || !text) return [];
+        if (!(await this.hasAny(organizationId))) return [];
         try {
             const embedding = await this.embed(text.slice(0, MAX_CONTENT), 'RETRIEVAL_QUERY');
             const { data, error } = await this.db.rpc('match_ai_memories', {
@@ -131,6 +170,7 @@ export class AIMemoryService {
     async forget(organizationId, id) {
         const { error } = await this.db.from('ai_memories').delete().eq('organization_id', organizationId).eq('id', id);
         if (error) throw error;
+        this.hasAnyCache.delete(organizationId);
         return true;
     }
 

@@ -81,7 +81,9 @@ export class AIFeedbackService {
         const final = event.final ?? null;
         let resolvedDecision = decision;
         let distance = null;
-        if (final != null && (decision === 'approved' || decision === 'edited')) {
+        // Without the agent's original text there is nothing to compare: an
+        // empty original would score as a full rewrite and teach a bogus preference.
+        if (final != null && subjectText(original).trim() && (decision === 'approved' || decision === 'edited')) {
             distance = editDistance(subjectText(original), subjectText(final));
             // The client may say "approved" for a lightly edited draft; the text decides.
             resolvedDecision = distance > 0 ? 'edited' : 'approved';
@@ -188,4 +190,12 @@ User's version:
     }
 }
 
-export default new AIFeedbackService();
+// The orchestrator's _llmCall walks the model fallback chain and rejects
+// truncated output. Imported lazily: the orchestrator imports this module's
+// dependencies, so a static import would be circular.
+const summarizeWithAgentModel = async (prompt) => {
+    const { default: orchestrator } = await import('../core/orchestrator.service.js');
+    return orchestrator._llmCall(prompt, { maxTokens: 200 });
+};
+
+export default new AIFeedbackService({ summarize: summarizeWithAgentModel });

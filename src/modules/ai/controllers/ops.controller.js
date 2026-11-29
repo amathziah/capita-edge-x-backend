@@ -6,6 +6,7 @@ import aiSemanticSearchService from '../search/semantic.service.js';
 import emailService from '../../../core/services/email.service.js';
 import { isCollectibleInvoice, resolveInvoiceStatus } from '../../invoices/invoiceStatus.service.js';
 import { APIError } from '../../../core/middleware/errorHandler.js';
+import aiFeedbackService from '../feedback/feedback.service.js';
 import {
     checkAICreditLimit,
     getOrganizationSettings,
@@ -17,6 +18,24 @@ import {
 const MAX_SUBJECT_LENGTH = 200;
 const MAX_BODY_LENGTH = 5000;
 const MAX_SWEEP_DRAFTS = 10;
+
+/**
+ * Log approval feedback without delaying or failing the user's request
+ * (research phase 2). recordMany never throws.
+ */
+const logFeedback = (req, events) => {
+    if (!events.length) return;
+    const owned = events.map((e) => ({ ...e, organizationId: req.user.organizationId, userId: req.user.id }));
+    aiFeedbackService.recordMany(owned).catch(() => {});
+};
+
+/** The agent's original draft as the client echoes it back: { subject, message } or null. */
+const draftOriginal = (value) => {
+    if (!value || typeof value !== 'object') return null;
+    const subject = typeof value.subject === 'string' ? value.subject.slice(0, MAX_SUBJECT_LENGTH) : '';
+    const message = typeof (value.message ?? value.body) === 'string' ? String(value.message ?? value.body).slice(0, MAX_BODY_LENGTH) : '';
+    return subject || message ? { subject, message } : null;
+};
 
 const loadInvoiceForAI = async (req, invoiceId) => {
     if (!invoiceId) throw new APIError('invoiceId is required', 400);
@@ -125,7 +144,20 @@ export const sendCollectionReminder = async (req, res) => {
         loadInvoiceForAI(req, invoiceId),
         getOrganizationSettings(req.user.organizationId)
     ]);
-    await sendApprovedReminder(req, invoice, { subject, body }, settingsBundle);
+    const sent = await sendApprovedReminder(req, invoice, { subject, body }, settingsBundle);
+
+    logFeedback(req, [{
+        subjectType: 'collection_draft',
+        subjectId: `invoice:${invoice.id}`,
+        decision: 'approved',
+        original: draftOriginal(req.body?.original) || {},
+        final: { subject, message: body },
+        customerId: invoice.customer_id || null,
+        customerName: sent.customerName,
+        traceId: req.body?.traceId || null,
+        latencyMs: req.body?.latencyMs,
+        metadata: { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, flow: 'single_draft' }
+    }]);
 
     res.json({ success: true, sentAt: new Date().toISOString() });
 };
@@ -146,6 +178,7 @@ export const sendCollectionSweep = async (req, res) => {
 
     const settingsBundle = await getOrganizationSettings(req.user.organizationId);
     const results = [];
+    const feedback = [];
     // Sequential on purpose: keeps us inside email-provider rate limits and
     // makes per-draft failures independent.
     for (const draft of drafts) {
@@ -157,10 +190,45 @@ export const sendCollectionSweep = async (req, res) => {
             const invoice = await loadInvoiceForAI(req, draft?.invoiceId);
             const sent = await sendApprovedReminder(req, invoice, { subject, body }, settingsBundle);
             results.push({ draftId, invoiceId: invoice.id, status: 'sent', recipient: sent.recipientEmail });
+            // Only sent drafts are user decisions; a failed send says nothing about the draft.
+            feedback.push({
+                subjectType: 'collection_draft',
+                subjectId: draftId,
+                decision: 'approved',               // becomes 'edited' if the text differs from `original`
+                original: draftOriginal(draft?.original) || {},
+                final: { subject, message: body },
+                customerId: invoice.customer_id || null,
+                customerName: sent.customerName,
+                traceId: req.body?.traceId || null,
+                latencyMs: draft?.latencyMs,
+                metadata: { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, flow: 'collections_sweep', personalizedWith: draft?.personalizedWith || [] }
+            });
         } catch (error) {
             results.push({ draftId, invoiceId: draft?.invoiceId || null, status: 'failed', error: error.message || 'Could not send reminder' });
         }
     }
+
+    // Drafts the user chose not to send: { id, invoiceId?, customerId?, customerName?, subject, message, reason? }.
+    const rejected = (Array.isArray(req.body?.rejected) ? req.body.rejected : []).slice(0, MAX_SWEEP_DRAFTS);
+    for (const draft of rejected) {
+        feedback.push({
+            subjectType: 'collection_draft',
+            subjectId: draft?.id || null,
+            decision: 'rejected',
+            original: draftOriginal(draft) || {},
+            customerId: draft?.customerId || null,
+            customerName: typeof draft?.customerName === 'string' ? draft.customerName.slice(0, 200) : null,
+            traceId: req.body?.traceId || null,
+            latencyMs: draft?.latencyMs,
+            metadata: {
+                invoiceId: draft?.invoiceId || null,
+                flow: 'collections_sweep',
+                ...(typeof draft?.reason === 'string' ? { reason: draft.reason.slice(0, 500) } : {}),
+                personalizedWith: draft?.personalizedWith || []
+            }
+        });
+    }
+    logFeedback(req, feedback);
 
     const sentCount = results.filter(r => r.status === 'sent').length;
     if (req.body?.traceId) {
@@ -226,6 +294,18 @@ export const executeAction = async (req, res) => {
     });
     if (result?.status === 'error' || result?.status === 'action_required') {
         throw new APIError(result.message || 'The approved action could not be completed.', 400);
+    }
+
+    if (APPROVAL_REQUIRED_ACTIONS.includes(action.type)) {
+        logFeedback(req, [{
+            subjectType: 'action',
+            subjectId: action.type,
+            decision: 'approved',
+            original: action.data || {},
+            traceId,
+            latencyMs: req.body?.latencyMs,
+            metadata: { resultStatus: result?.status || null }
+        }]);
     }
 
     if (traceId) {

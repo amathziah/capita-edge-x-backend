@@ -12,6 +12,7 @@ export const CONFIGS = {
     no_templates: { templates: false },
     no_router: { router: false },
     no_grounding_rules: { groundingRules: false },
+    no_memory: { memory: false },
     // Everything that guards grounding removed: what the bare tool loop does alone.
     minimal: { critic: false, templates: false, groundingRules: false }
 };

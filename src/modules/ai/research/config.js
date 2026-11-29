@@ -11,9 +11,10 @@
  *   templates       deterministic overrides for cash-flow / expense / overdue answers
  *   router          LLM intent router; off → every query goes to the tool loop
  *   groundingRules  GROUNDING RULES section of the system prompt
+ *   memory          long-term memory recall (ai_memories) in the tool loop and skills
  */
 
-export const RESEARCH_SWITCHES = Object.freeze(['critic', 'templates', 'router', 'groundingRules']);
+export const RESEARCH_SWITCHES = Object.freeze(['critic', 'templates', 'router', 'groundingRules', 'memory']);
 
 const DEFAULTS = Object.freeze(Object.fromEntries(RESEARCH_SWITCHES.map((name) => [name, true])));
 

@@ -250,6 +250,7 @@ class AIReadModelService {
                 return {
                     id: invoice.id,
                     invoiceNumber: invoice.invoiceNumber,
+                    customerId: invoice.customer_id || null,
                     dueDate: invoice.dueDate || invoice.due_date || null,
                     total: totalAmount,
                     balanceDue,

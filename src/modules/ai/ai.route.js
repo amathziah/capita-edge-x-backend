@@ -54,6 +54,11 @@ router.post('/ai/collections/send', aiLimiter, asyncHandler(aiController.sendCol
 // Executes the approval-gated send step of the collections_sweep skill
 router.post('/ai/skills/collections_sweep/send', aiLimiter, asyncHandler(aiController.sendCollectionSweep));
 
+// Research phase 2: approval feedback + user control over agent memory
+router.post('/ai/feedback', metaLimiter, asyncHandler(aiController.recordFeedback));
+router.get('/ai/memories', metaLimiter, asyncHandler(aiController.listMemories));
+router.delete('/ai/memories/:id', metaLimiter, asyncHandler(aiController.deleteMemory));
+
 // Legacy /negotiate-settlement route (called from client/src/services/dataService.ts)
 router.post('/negotiate-settlement', aiLimiter, asyncHandler(aiController.negotiateSettlement));
 

@@ -1,6 +1,6 @@
 # AI Module — Architecture Context
 
-> Scope: `src/modules/ai/` (26 files). Updated 2026-11-28 after the fixes listed in §14.
+> Scope: `src/modules/ai/` (31 files). Updated 2026-11-29: research additions in §15.
 > Purpose: working context for anyone (human or agent) changing the Capita AI agent.
 
 ---
@@ -41,6 +41,10 @@ ai/
 ├── actions/executor.service.js  prepareAction (preview) + execute (real mutations: customer, invoice draft, reminder email)
 ├── agent/session.service.js     In-memory per-conversation routing hint (current domain); not history
 ├── search/semantic.service.js   RAG: Gemini embeddings (768d) + Postgres hybrid RRF; keyword fallback
+├── research/config.js           Ablation switches (critic, templates, router, groundingRules, memory); all default on
+├── memory/memory.service.js     Long-term memory (ai_memories): remember / recall / forget / list; fails open
+├── feedback/feedback.service.js Approval feedback (ai_feedback_events); edit distance; edits → procedural memories
+├── controllers/research.controller.js  POST /ai/feedback, GET /ai/memories, DELETE /ai/memories/:id
 └── infra/
     ├── modelRouter.service.js   MODEL_FALLBACK_CHAIN + chainStartingWith()
     ├── budget.service.js        Monthly org quota: Redis counter + Postgres RPC reservation + refund
@@ -299,6 +303,9 @@ Everything except Redis and Supabase is **process-local** (rate bucket, caches, 
 | POST | /ai/collections/send | ai | sendCollectionReminder (approval required) | – |
 | POST | /ai/skills/collections_sweep/send | ai | sendCollectionSweep (approval required) | – |
 | POST | /negotiate-settlement, /ai/settlement | ai | negotiateSettlement | ✔ |
+| POST | /ai/feedback | meta | recordFeedback (approve/edit/reject/dismiss of agent output) | – |
+| GET | /ai/memories | meta | listMemories ("what Capita remembers") | – |
+| DELETE | /ai/memories/:id | meta | deleteMemory | – |
 
 `/ai/workspaces/:domain` + `guidedDesk`: the desk config is picked **per request** from the org's `businessType` (or `?persona=`). Freelancers (`solopreneur`) get simplified labels for invoices/payments/expenses. All five domains always resolve, falling back to the full desk.
 
@@ -362,7 +369,16 @@ DB objects used: tables `ai_requests, ai_conversations, ai_chat_messages, ai_ses
 - `gemini-2.0-flash` (last in `MODEL_FALLBACK_CHAIN`) now returns 404 (retired by Google), so the chain effectively has two models.
 - The critic over-flags (about 10 false alarms per 57 runs in the eval) and has hallucinated a claim once. It only flags, so the cost is tokens.
 
-## 15. How to extend
+## 15. Research additions (2026-11-29, see `research/README.md`)
+
+- **Ablation switches** (`research/config.js`): `getResearchConfig(context)` reads `context.research` (set only by the eval runner) and `AI_RESEARCH_ABLATIONS`. Off-switches skip the critic (`_verify`), templates (`_renderGroundedFinanceAnswer` returns null), the router (everything → tool_loop), the GROUNDING RULES prompt section, or memory recall. Ablated requests are tagged `data.ablations` and never cached.
+- **Memory**: `_runAgenticLoop` calls `_recallMemories(query)` and appends `formatForPrompt(memories)` ("may be outdated; figures still come from tools") to the system prompt; `data.memories` lists what was used; such answers are never cached. Skills receive a `recallMemories` runner (null when memory is off). `collections_sweep` recalls per-customer procedural memories and passes them as `preferences` (tone/wording only); drafts carry `customerId` and `personalizedWith`. `recall` returns immediately for orgs without memories (cached 60 s `hasAny`), so they pay no embedding call.
+- **Feedback**: `sendCollectionReminder`, `sendCollectionSweep` (sent drafts + `rejected` list) and approved `executeAction` log events in the background via `logFeedback`; the client reports rejections/dismissals through `POST /ai/feedback`. `learn()` turns edits ≥ 0.15 (word-level) and rejections of customer reminders into procedural memories (one-sentence model summary, deterministic fallback).
+- **Tables**: `ai_feedback_events`, `ai_memories` (+ HNSW index) and RPC `match_ai_memories` (SECURITY DEFINER, backend-only) from `database/migrations/20261129_ai_memory_feedback.sql`.
+- **Fixes**: `get_overdue_invoices` rows now include `customerId`; customer tools accept `customerId`, `customerName`, `customer` or `name` (Gemini sometimes sends an undeclared `customerName`).
+- **Eval**: `--config <name>` (`tests/eval/configs.mjs`), `eval:ablations`, results store `config`, `git` and per-answer `toolArgs`; Python analysis in `research/analysis/`.
+
+## 16. How to extend
 
 - **New tool:** add an entry to `TOOL_DEFINITIONS` (description = the model's guidance, `uiComponent` if it maps to a desk), add an arg schema in `getGeminiFunctionDeclarations` if needed, add a `case` in `executeTool`, and return `{data, meta}`. Read data through `this._read(context, …)` so it is memoized. If it mutates, return `prepareAction(...)`, implement the real write in `executor.execute`, and add the type to `APPROVAL_REQUIRED_ACTIONS` (one place).
 - **New skill:** create `skills/<name>.skill.js` exporting `{id,label,trigger,domain,destructive,plan,execute}`, register it in `skillRegistry`, and add a narration branch in `orchestrator._narrateSkill` if needed. The `trigger` text drives routing, and confidence must be ≥0.7.

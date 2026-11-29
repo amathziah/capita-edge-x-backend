@@ -33,6 +33,10 @@ const { textHasNumber, checkGrounding, percentile } = await import('./lib/scorin
 const { judge } = await import('./lib/judge.mjs');
 const { buildFixture, ORG_ID, USER_ID } = await import('./fixture.mjs');
 const { CASES } = await import('./cases.mjs');
+const { CONFIGS, DEFAULT_CONFIG } = await import('./configs.mjs');
+const { getResearchConfig, ablatedSwitches } = await import('../../src/modules/ai/research/config.js');
+const { MODEL_FALLBACK_CHAIN } = await import('../../src/modules/ai/infra/modelRouter.service.js');
+const { execSync } = await import('node:child_process');
 
 const { default: orchestrator } = await import('../../src/modules/ai/core/orchestrator.service.js');
 const { default: toolRegistry } = await import('../../src/modules/ai/workspace/toolRegistry.service.js');
@@ -53,6 +57,21 @@ const repeat = Math.max(1, Number(option('repeat', 1)));
 const concurrency = Math.max(1, Number(option('concurrency', 2)));
 const caseFilter = option('case')?.split(',').map((s) => s.trim());
 const categoryFilter = option('category');
+const configName = option('config', DEFAULT_CONFIG);
+if (!CONFIGS[configName]) {
+    console.error(`Unknown --config "${configName}". Choose one of: ${Object.keys(CONFIGS).join(', ')}`);
+    process.exit(2);
+}
+const research = CONFIGS[configName];
+const gitInfo = (() => {
+    try {
+        const sha = execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+        const dirty = execSync('git status --porcelain -- src tests', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim().length > 0;
+        return { sha, dirty };
+    } catch {
+        return { sha: null, dirty: null };
+    }
+})();
 
 const selected = CASES.filter((c) => (!caseFilter || caseFilter.includes(c.id)) && (!categoryFilter || c.category === categoryFilter));
 if (!selected.length) {
@@ -105,6 +124,7 @@ const buildContext = (testCase) => {
         conversationId: null,
         query: testCase.query,
         skipCache: true,
+        research,
         invoices: [], customers: [], expenses: [], payments: [],
         stats: {}, safeToSpend: {}, ageing: {}, growth: {}, deepContext: {},
         customerInsights: [], personaStats: {}, revenueTrends: []
@@ -198,6 +218,7 @@ async function runCase(testCase, runIndex) {
     return {
         id: testCase.id,
         category: testCase.category,
+        config: configName,
         run: runIndex,
         query: testCase.query,
         answer,
@@ -226,7 +247,7 @@ loadTables(buildFixture());
 const jobs = [];
 for (let r = 1; r <= repeat; r += 1) selected.forEach((c) => jobs.push({ testCase: c, run: r }));
 
-console.log(`\nCapita AI eval — ${selected.length} case(s) × ${repeat} run(s), concurrency ${concurrency}, judge ${useJudge ? 'on' : 'off'}\n`);
+console.log(`\nCapita AI eval — config ${configName}, ${selected.length} case(s) × ${repeat} run(s), concurrency ${concurrency}, judge ${useJudge ? 'on' : 'off'}\n`);
 
 const results = [];
 let next = 0;
@@ -292,6 +313,10 @@ const flaky = repeat > 1
 
 const summary = {
     when: new Date().toISOString(),
+    config: configName,
+    ablations: ablatedSwitches(getResearchConfig({ research })),
+    models: MODEL_FALLBACK_CHAIN,
+    git: gitInfo,
     cases: selected.length,
     runs: repeat,
     judge: useJudge,
@@ -311,7 +336,7 @@ const summary = {
 
 const lines = [
     '',
-    '──────────────── Summary ────────────────',
+    `──────────────── Summary (config: ${configName}) ────────────────`,
     `Cases passed        ${passedCount}/${results.length} (${pct(passedCount, results.length)})`,
     ...categories.map((cat) => `  ${cat.padEnd(17)} ${byCategory[cat].passed}/${byCategory[cat].total}`),
     `Fact accuracy       ${factFound}/${factTotal} (${pct(factFound, factTotal)})`,
@@ -332,11 +357,11 @@ console.log(lines.join('\n'));
 const outDir = path.join(HERE, 'results');
 fs.mkdirSync(outDir, { recursive: true });
 const stamp = summary.when.replace(/[:.]/g, '-');
-const jsonPath = path.join(outDir, `run-${stamp}.json`);
+const jsonPath = path.join(outDir, `run-${stamp}-${configName}.json`);
 fs.writeFileSync(jsonPath, JSON.stringify({ summary, results }, null, 2));
 
 const md = [
-    `# Capita AI eval — ${summary.when}`,
+    `# Capita AI eval — ${summary.when} — config \`${configName}\``,
     '',
     '```',
     ...lines.slice(2),

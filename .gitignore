@@ -22,3 +22,9 @@ database.sqlite
 
 # AI eval output
 tests/eval/results/
+
+# Research analysis (Python)
+research/analysis/.venv/
+research/analysis/out/
+**/__pycache__/
+.pytest_cache/

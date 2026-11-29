@@ -12,7 +12,10 @@
         "test": "node -e \"console.log('No backend test files configured.')\"",
         "test:ai": "npm run test:eval",
         "test:eval": "node --import ./tests/eval/lib/register.mjs --test tests/eval/",
-        "eval:ai": "node --import ./tests/eval/lib/register.mjs tests/eval/run.mjs"
+        "eval:ai": "node --import ./tests/eval/lib/register.mjs tests/eval/run.mjs",
+        "eval:ablations": "node tests/eval/ablate.mjs",
+        "research:report": "cd research/analysis && .venv/bin/python -m capita_eval",
+        "research:test": "cd research/analysis && .venv/bin/python -m pytest -q tests"
     },
     "dependencies": {
         "@google/generative-ai": "^0.24.1",

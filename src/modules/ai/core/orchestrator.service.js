@@ -9,6 +9,7 @@ import aiIntentRouterService from '../intent/router.service.js';
 import aiSkillRegistryService from '../skills/skillRegistry.service.js';
 import aiCriticService from './critic.service.js';
 import { APPROVAL_REQUIRED_ACTIONS } from '../actions/executor.service.js';
+import { getResearchConfig, ablatedSwitches } from '../research/config.js';
 
 /**
  * AI Orchestrator — agentic with intent router, skills, and critic.
@@ -72,6 +73,7 @@ class AIOrchestratorService {
         const locale = context.settings?.locale || 'en-US';
         const today = new Date().toLocaleDateString(locale, { day: 'numeric', month: 'short', year: 'numeric' });
         const taxSystem = context.settings?.taxSystem || (currency === 'INR' ? 'GST/TDS' : 'local tax');
+        const { groundingRules } = getResearchConfig(context);
 
         const skillSummary = aiSkillRegistryService.listSkills()
             .map(s => `  - ${s.id}: ${s.label}`)
@@ -119,7 +121,7 @@ RESPONSE STYLE
 - Use "Act today" / "Urgent" / "No issues" labels explicitly — don't bury severity in prose.
 - Format currency as ${currency} values. Never mix currency symbols.
 
-GROUNDING RULES (a verifier checks every answer)
+${groundingRules ? `GROUNDING RULES (a verifier checks every answer)
 - Every number, name, date, and status about THIS business MUST come from tool results. Never invent figures. (General definitions and concepts are not business data and need no tool.)
 - Keep the reporting period attached to every total. Never describe all-time totals as monthly, quarterly, or last-three-month figures.
 - When listing expense categories, include the amount for every listed category and state whether the figures are for the month, quarter, or all time.
@@ -134,7 +136,7 @@ GROUNDING RULES (a verifier checks every answer)
 - When get_knowledge_base returns evidence, cite its source title in the answer and do not state policy details absent from those excerpts.
 - For tax/legal topics: append "Verify against your local tax authority before acting."
 
-Markdown allowed. Keep it tight.`;
+` : ''}Markdown allowed. Keep it tight.`;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -242,6 +244,7 @@ Markdown allowed. Keep it tight.`;
     }
 
     _renderGroundedFinanceAnswer(query, toolCalls = [], toolResults = [], context = {}) {
+        if (!getResearchConfig(context).templates) return null;
         const resultFor = (name) => {
             const index = toolCalls.findIndex((call, i) => call.name === name && toolResults[i]?.ok);
             return index >= 0 ? toolResults[index].data : null;
@@ -406,6 +409,12 @@ Markdown allowed. Keep it tight.`;
         return '';
     }
 
+    /** Critic pass, unless the critic is ablated for this request. */
+    async _verify(args, context) {
+        if (!getResearchConfig(context).critic) return { ok: true, skipped: true, reason: 'ablated' };
+        return aiCriticService.verify(args);
+    }
+
     _criticSummary(verdict) {
         return verdict.skipped
             ? { ok: true, skipped: true, reason: verdict.reason || 'unavailable' }
@@ -444,7 +453,7 @@ Markdown allowed. Keep it tight.`;
         const toolResults = completedToolSteps.map(s => ({ ok: true, data: s.result, meta: null }));
 
         emit({ type: 'status', stage: 'verifying' });
-        const verdict = await aiCriticService.verify({ query, finalText, toolCalls, toolResults });
+        const verdict = await this._verify({ query, finalText, toolCalls, toolResults }, context);
         usageMeter?.add(verdict.usage);
         const grounded = toolResults.length > 0;
 
@@ -660,7 +669,7 @@ Markdown allowed. Keep it tight.`;
         const grounded = toolResults.some(r => r.ok);
 
         emit({ type: 'status', stage: 'verifying' });
-        const verdict = await aiCriticService.verify({ query, finalText, toolCalls, toolResults });
+        const verdict = await this._verify({ query, finalText, toolCalls, toolResults }, context);
         usageMeter.add(verdict.usage);
 
         return {
@@ -687,6 +696,13 @@ Markdown allowed. Keep it tight.`;
     // ─────────────────────────────────────────────────────────────────────────
 
     async _classifyAndRoute(query, context) {
+        if (!getResearchConfig(context).router) {
+            return {
+                route: 'tool_loop',
+                intent: { intent: 'data_question', domain: null, suggestedSkill: null, confidence: null, reasoning: 'router_ablated', source: 'ablated' },
+                usage: null
+            };
+        }
         const { usage, ...intent } = await aiIntentRouterService.classify(query, context);
         const q = String(query || '').toLowerCase();
         const asksForCollectionsAction = /\b(chase|collection\s+sweep|run\s+collections?|follow[ -]?up|send|draft|remind|reminder|queue)\b/.test(q);
@@ -782,7 +798,8 @@ Markdown allowed. Keep it tight.`;
         } else {
             result = await this._runAgenticLoop(query, requestContext, { traceId, usageMeter, emit, stream });
         }
-        result.data = { ...result.data, intent };
+        const ablations = ablatedSwitches(getResearchConfig(context));
+        result.data = { ...result.data, intent, ...(ablations.length ? { ablations } : {}) };
         result.usage = usageMeter.value;
         result.traceId = traceId;
 
@@ -791,7 +808,7 @@ Markdown allowed. Keep it tight.`;
 
         // Only cache context-free conversational answers. Tool-backed answers can
         // become stale as soon as invoices, payments, or expenses change.
-        if (intent?.intent === 'conversational' && !result.data?.grounded && !result.action) {
+        if (intent?.intent === 'conversational' && !result.data?.grounded && !result.action && !ablations.length) {
             const { streamed, ...cacheable } = result;
             aiCachingService.set('chat', context.organizationId, query, cacheable, {
                 persist: true,

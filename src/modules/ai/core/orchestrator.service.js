@@ -590,16 +590,28 @@ ${groundingRules ? `GROUNDING RULES (a verifier checks every answer)
 
                 const result = await this.runtime.generateContentStream(modelName, model, { contents });
                 let sawFunctionCall = false;
+                const rawCallParts = [];
                 for await (const chunk of result.stream) {
                     for (const part of chunk?.candidates?.[0]?.content?.parts || []) {
-                        if (part.functionCall) sawFunctionCall = true;
+                        if (part.functionCall) {
+                            sawFunctionCall = true;
+                            rawCallParts.push(part);
+                        }
                         if (!sawFunctionCall && typeof part.text === 'string' && part.text) {
                             emitted = true;
                             onText(part.text);
                         }
                     }
                 }
-                return { response: await result.response, modelName };
+                const response = await result.response;
+                // The SDK's stream aggregation copies only text/functionCall and
+                // drops thoughtSignature, which Gemini 3-series models require
+                // on the next turn. Restore the raw function-call parts.
+                const content = response?.candidates?.[0]?.content;
+                if (rawCallParts.length && content) {
+                    content.parts = [...(content.parts || []).filter(p => !p.functionCall), ...rawCallParts];
+                }
+                return { response, modelName };
             } catch (err) {
                 if (!emitted && this.runtime.isRetryable(err, modelName)) continue;
                 throw err;

@@ -193,7 +193,10 @@ ${groundingRules ? `GROUNDING RULES (a verifier checks every answer)
             for (const c of candidates) {
                 const parts = c?.content?.parts || [];
                 for (const p of parts) {
-                    if (p.functionCall) calls.push({ name: p.functionCall.name, args: p.functionCall.args || {} });
+                    // Keep the raw part: Gemini 3-series models attach a
+                    // thoughtSignature (and call id) that must be echoed back
+                    // verbatim on the next turn, or the request is rejected (400).
+                    if (p.functionCall) calls.push({ name: p.functionCall.name, args: p.functionCall.args || {}, part: p });
                 }
             }
         } catch { /* ignore */ }
@@ -653,7 +656,7 @@ ${groundingRules ? `GROUNDING RULES (a verifier checks every answer)
             emit({ type: 'status', stage: 'tool', tools: calls.map(c => c.name) });
             contents.push({
                 role: 'model',
-                parts: calls.map(c => ({ functionCall: { name: c.name, args: c.args } }))
+                parts: calls.map(c => c.part || { functionCall: { name: c.name, args: c.args } })
             });
 
             const settled = await Promise.all(calls.map(c => this._runTool(c.name, c.args, toolContext, traceId)));

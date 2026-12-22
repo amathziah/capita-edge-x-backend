@@ -28,3 +28,4 @@ research/analysis/.venv/
 research/analysis/out/
 **/__pycache__/
 .pytest_cache/
+research/datasets/raw/

@@ -1,6 +1,7 @@
 import collectionsSweepSkill from './collectionsSweep.skill.js';
 import monthEndCloseSkill from './monthEndClose.skill.js';
 import cashShortfallResponseSkill from './cashShortfallResponse.skill.js';
+import growthPlanSkill from './growthPlan.skill.js';
 
 /**
  * Skill Registry
@@ -22,7 +23,8 @@ import cashShortfallResponseSkill from './cashShortfallResponse.skill.js';
 const SKILLS = {
     [collectionsSweepSkill.id]: collectionsSweepSkill,
     [monthEndCloseSkill.id]: monthEndCloseSkill,
-    [cashShortfallResponseSkill.id]: cashShortfallResponseSkill
+    [cashShortfallResponseSkill.id]: cashShortfallResponseSkill,
+    [growthPlanSkill.id]: growthPlanSkill
 };
 
 class AISkillRegistryService {

@@ -384,3 +384,34 @@ DB objects used: tables `ai_requests, ai_conversations, ai_chat_messages, ai_ses
 - **New skill:** create `skills/<name>.skill.js` exporting `{id,label,trigger,domain,destructive,plan,execute}`, register it in `skillRegistry`, and add a narration branch in `orchestrator._narrateSkill` if needed. The `trigger` text drives routing, and confidence must be ≥0.7.
 - **New model:** update `MODEL_TIERS`/`MODEL_FALLBACK_CHAIN` and `AI_PRICING` in `tierConfig.js` (cost calc falls back to flash pricing).
 - **Grounding change:** update the system prompt rules, `_renderGroundedFinanceAnswer` templates, and the critic prompt together.
+
+## 17. Growth agent (knowledge graph → plan → approval-gated actions)
+
+Added 2026-12-22 on `research/trustworthy-agentic-ai`.
+
+```
+growth/connectors.service.js   capita_ledger (REAL: customers, invoices, invoice_items, products, payments, recurring_invoices)
+                               mock_inbox (MOCK: growth/fixtures/customerMessages.json, matched to customers by exact name)
+growth/knowledgeGraph.js       typed in-memory graph: customer -BILLED→ invoice -CONTAINS→ product, customer -BOUGHT→ product,
+                               customer -SENT→ message; lookalikes() = 2-hop customer → product ← customer
+growth/growthAnalysis.js       pure: run rate (issued invoices, last 90 days × 4, trend vs prior 90), churn risk (same formula as
+                               analytics.service + message-signal drivers), revenue at risk, concentration, expansion, recurring candidates
+growth/outreachTemplates.js    deterministic email drafts (checkin / winback / service_recovery / expansion)
+skills/growthPlan.skill.js     get_growth_analysis → plan built in code → LLM writes a summary that must contain no digits → approval gate
+```
+
+- **Tool:** `get_growth_analysis` (read). **Actions** (approval required): `send_customer_checkin`, `setup_recurring_invoice`.
+- **Safety:** email goes to the address on file, never the payload; one outreach per customer, kind and week (`collection_logs`, `strategy_used = growth_<kind>`); one active recurring schedule per customer; `auto_send = false`; message text is classified by rules and quoted, never followed.
+- **Mock switch:** `GROWTH_MOCK_CONNECTORS=true|false` (default on outside production). Every answer lists its sources and marks mock ones.
+- **Tests:** `tests/eval/growth.test.mjs` (12 offline, hand-computed numbers); eval category `growth` (4 live cases).
+- **Frontend:** `GrowthPlanActions.tsx` lists the plan's proposed actions, each with its own `AIActionApprovalCard`.
+
+### 17.1 Company brain view
+`GET /ai/brain` (read-only, no LLM, no credits) returns `buildBrainGraph(analysis)` from `growth/brainGraph.js`: the growth knowledge graph projected for display (business → customers → products, customer → message signals, dashed OPPORTUNITY edges for 2-hop upsell gaps). Up to 40 customers (attention first, then value) and 30 products. `analyzeGrowth` carries the live graph as a non-enumerable `knowledgeGraph`, so it never reaches JSON or tool results. Frontend: Control Room → "Brain" toggle (`features/dashboard/components/CompanyBrain.tsx`, in-house force layout, no graph library).
+
+### 17.2 Daily briefing (Control Room "Today's plan")
+`GET /ai/briefing[?refresh=1]` → `growth/dailyBriefing.service.js`. Goals in priority order: collect (top 3 overdue invoices by balance → `send_reminder` by invoice number), then the growth plan's protect / expand / recurring / concentration (same `buildGrowthPlan`). Customers sent growth outreach in the last 7 days (`collection_logs.strategy_used growth_%`) drop out of today's actions. The model writes only a 2-sentence headline (zero-digit rule, cached per org + day + goal signature, ≈1 call/day); template otherwise. Read-only: actions run through `/ai/actions/execute` with `approved: true`. Frontend: `features/dashboard/components/TodaysBriefing.tsx`, mounted above the Control Room views. `send_reminder` now skips the customer-name lookup when an invoice number is given.
+
+## 18. AI playbook (owner-written business context)
+`GET/PUT /ai/playbook` → `playbook/playbook.service.js`. Fields: whatWeDo, valueProposition, idealCustomers, customerTreatment, neverDo, tone (warm | professional | friendly) and proactive `checks` (overdue minDays/minAmount, churnRisk, quietCustomers days, upsell, recurring, concentration maxSharePct). Stored in the existing `business_knowledge` table (category `ai_playbook`, one row per section; checks config in `tags` as `checks.<name>.<field>=<value>`), so no schema change and hybrid search can retrieve it. Validated and clamped server-side; 60 s in-memory cache, cleared on save; save triggers a best-effort semantic reindex.
+Used by: the chat system prompt (`formatPlaybookForPrompt`, preference only: never overrides grounding or approvals); outreach drafts (`draftOutreach(kind, ctx, {tone, valueProposition})`, value proposition only on sales-type emails, never on an apology); the growth plan skill; Today's plan (checks switch goals on/off, set thresholds, and add a "quiet customers" goal; the headline prompt gets the business description). Frontend: Settings → "AI playbook" tab (`features/settings/components/AIPlaybookTab.tsx`, deep link `/dashboard/settings?tab=ai`).

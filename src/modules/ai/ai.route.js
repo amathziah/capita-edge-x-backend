@@ -44,6 +44,10 @@ router.delete('/ai/history', aiLimiter, asyncHandler(aiController.deleteChatHist
 router.get('/ai/traces', metaLimiter, asyncHandler(aiController.getTraces));
 router.get('/ai/traces/:traceId', metaLimiter, asyncHandler(aiController.getTraceById));
 router.post('/ai/knowledge/reindex', aiLimiter, asyncHandler(aiController.reindexKnowledge));
+router.get('/ai/playbook', metaLimiter, asyncHandler(aiController.getPlaybook)); // Owner's business playbook
+router.put('/ai/playbook', metaLimiter, asyncHandler(aiController.savePlaybook));
+router.get('/ai/briefing', aiLimiter, asyncHandler(aiController.getDailyBriefing)); // Control Room daily plan (≈1 model call per org per day)
+router.get('/ai/brain', metaLimiter, asyncHandler(aiController.getCompanyBrain)); // Company brain: knowledge graph view (read-only, no LLM)
 router.post('/ai/actions/execute', aiLimiter, asyncHandler(aiController.executeAction));
 router.get('/ai/config', metaLimiter, asyncHandler(aiController.getConfig)); // Use metaLimiter
 router.get('/ai/budget', metaLimiter, asyncHandler(aiController.getBudget)); // Daily AI budget status

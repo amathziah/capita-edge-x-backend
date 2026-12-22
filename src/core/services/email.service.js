@@ -87,6 +87,9 @@ class EmailService {
      * Create dynamic transporter based on settings
      */
     async createTransporter(settings = {}) {
+        // MOCK_EMAIL=true means nothing leaves the machine, even when the org
+        // has a Gmail integration (local dev has no Google client credentials).
+        if (this.mockMode) return null;
         const orgId = settings.organizationId || settings.organization_id;
         // 0. Check for Native Google OAuth Integration
         if (orgId) {
@@ -149,6 +152,9 @@ class EmailService {
      * Verify connection with provided settings
      */
     async verifyConnection(settings) {
+        if (this.mockMode) {
+            return { success: false, error: 'Mock email mode is on (MOCK_EMAIL=true), so no real connection is made. Turn it off to test SMTP or Gmail.' };
+        }
         try {
             const transporter = await this.createTransporter(settings);
             await transporter.verify();
@@ -165,7 +171,8 @@ class EmailService {
     async sendInvoice(invoice, pdfPath, recipientEmail, settings = {}) {
         const orgId = settings.organizationId || settings.organization_id;
         // 1. Check for Google OAuth Integration (Bypasses SMTP block on Render)
-        if (orgId) {
+        // MOCK_EMAIL wins over a saved Google integration (as in createTransporter).
+        if (orgId && !this.mockMode) {
             try {
                 const { data: integration } = await supabase
                     .from('organization_integrations')
@@ -322,7 +329,7 @@ class EmailService {
 
         const orgId = settings.organizationId || settings.organization_id;
         // 1. Check for Google OAuth Integration (Bypasses SMTP block on Render)
-        if (orgId) {
+        if (orgId && !this.mockMode) { // MOCK_EMAIL wins over a saved Google integration
             try {
                 const { data: integration } = await supabase
                     .from('organization_integrations')
@@ -479,6 +486,7 @@ class EmailService {
             console.log('------ MOCK CUSTOM EMAIL SENT ------');
             console.log(`To: ${recipientEmail}`);
             console.log(`Subject: ${subject}`);
+            console.log(String(html || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim());
             console.log('------------------------------------');
             return { success: true, messageId: `mock-custom-${Date.now()}` };
         }
@@ -646,7 +654,7 @@ class EmailService {
 
         const orgId = settings.organizationId || settings.organization_id;
         // 1. Check for Google OAuth Integration (Bypasses SMTP block on Render)
-        if (orgId) {
+        if (orgId && !this.mockMode) { // MOCK_EMAIL wins over a saved Google integration
             try {
                 const { data: integration } = await supabase
                     .from('organization_integrations')

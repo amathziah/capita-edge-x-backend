@@ -35,3 +35,5 @@ export {
     listMemories,
     deleteMemory
 } from './research.controller.js';
+
+export { getCompanyBrain, getDailyBriefing, getPlaybook, savePlaybook } from './growth.controller.js';

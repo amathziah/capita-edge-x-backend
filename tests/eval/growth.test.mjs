@@ -206,7 +206,7 @@ test('the skill drops a model summary that contains digits (numbers come only fr
     assert.equal(withDigits.steps.find((s) => s.id === 'write_plan').result.summarySource, 'template');
     assert.equal(withDigits.status, 'awaiting_approval');
     assert.equal(withDigits.proposedActions.length, 5);
-    assert.match(withDigits.narrative, /INR 6,80,000 a year billed/);
+    assert.match(withDigits.narrative, /₹6,80,000 a year billed/);
     assert.match(withDigits.narrative, /up 13\.33%/);
 
     const clean = await growthSkill.execute(await growthSkill.plan(ctx), ctx, { callTool, callLLM: async () => 'Win back the customers drifting away before chasing new ones.' });
@@ -309,7 +309,7 @@ test('daily briefing: cash first, then the growth goals; every action is code-bu
     assert.deepEqual(b.goals.map((g) => g.id), ['collect', 'protect', 'expand', 'recurring', 'concentration']);
     // Only Gamma's GC-6 (40,000, due 5 days ago) is overdue; Delta is not due yet, the rest are paid.
     const collect = b.goals[0];
-    assert.equal(collect.metric, 'INR 40,000 overdue across 1 invoice(s)');
+    assert.equal(collect.metric, '₹40,000 overdue across 1 invoice(s)');
     assert.deepEqual(collect.actions.map((a) => [a.type, a.data.invoiceNumber]), [['send_reminder', 'GC-6']]);
     assert.equal(b.kpis.overdue, 40000);
     assert.equal(b.kpis.runRate, 680000);
@@ -452,4 +452,16 @@ test('approved reminder sends the approved text to the invoice email, never a pa
     } finally {
         emailService.sendCustomEmail = original;
     }
+});
+
+test('chat tool get_weekly_report returns code-computed numbers for last week (no writes)', async () => {
+    loadTables(growthTables());
+    const res = await toolRegistry.executeTool('get_weekly_report', { organizationId: ORG, readCache: new Map() }, { offset: 1 });
+    assert.equal(res.meta.source, 'get_weekly_report');
+    assert.ok(res.data.metrics && typeof res.data.metrics.collected.value === 'number');
+    assert.equal(res.data.trend.length, 8);
+    assert.equal('narrative' in res.data, false, 'the chat model narrates; the tool returns numbers only');
+    // Overdue is from current balances: Gamma's GC-6 (40,000) is the only overdue invoice.
+    assert.equal(res.data.metrics.overdue.value, 40000);
+    assert.equal(getWriteLog().length, 0);
 });

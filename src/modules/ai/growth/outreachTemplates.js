@@ -96,7 +96,7 @@ export function draftPaymentReminder(invoice = {}, { currency = 'INR', paymentIn
     const t = REMINDER_GREETING[tone] ? tone : 'warm';
     let amount;
     try {
-        amount = new Intl.NumberFormat('en-IN', { style: 'currency', currency, maximumFractionDigits: 2, minimumFractionDigits: 0 }).format(Number(invoice.balanceDue || 0));
+        amount = new Intl.NumberFormat(currency === 'INR' ? 'en-IN' : 'en-GB', { style: 'currency', currency, maximumFractionDigits: 2, minimumFractionDigits: 0 }).format(Number(invoice.balanceDue || 0));
     } catch {
         amount = `${currency} ${Number(invoice.balanceDue || 0).toLocaleString('en-IN')}`;
     }

@@ -1,3 +1,4 @@
+import { clockNow, clockNowMs } from '../../../core/clock/orgClock.js';
 import { supabase } from '../../../core/database/supabase.js';
 import aiReadModelService from './readModel.service.js';
 import playbookService from '../playbook/playbook.service.js';
@@ -169,6 +170,21 @@ const TOOL_DEFINITIONS = {
         uiComponent: null,
         category: 'customers'
     },
+    retrieve_context: {
+        id: 'retrieve_context',
+        label: 'Knowledge & Graph Retrieval',
+        description: 'Advanced retrieval over everything the business knows, with citations: its own documents and playbook (hybrid vector + keyword search with query rewriting, reranking and neighbouring passages), the knowledge graph (facts about named customers, products and invoices: what they buy, who buys alike, what is bought together, churn drivers), customer communities (groups of customers who buy alike, with value and risk) and learned memory. Use for policy/procedure questions, questions about relationships between customers and products, "what kinds of customers do I have", or when other tools lack the context. Call again with a sharper question if the first results are thin. For exact balances and totals use the ledger tools.',
+        uiComponent: null,
+        category: 'knowledge',
+        supportsSemanticSearch: true
+    },
+    get_weekly_report: {
+        id: 'get_weekly_report',
+        label: 'Weekly Report',
+        description: 'Weekly business report for one Monday–Sunday week vs the week before: invoiced, collected, expenses, net cash, collection rate, outstanding and overdue with ageing, newly overdue invoices, top payers, largest invoices, spending by category and an eight-week trend. offset 1 = last week (default), 0 = this week so far. Use for "how did last week go", weekly summaries or week-over-week questions.',
+        uiComponent: null,
+        category: 'reports'
+    },
     send_customer_checkin: {
         id: 'send_customer_checkin',
         label: 'Customer Outreach Email',
@@ -264,6 +280,18 @@ class AIToolRegistryService {
                     product: { type: 'string', description: 'Product to mention, for kind "expansion" only.' }
                 },
                 required: ['customerName']
+            },
+            retrieve_context: {
+                type: 'object',
+                properties: {
+                    query: { type: 'string', description: 'The question to retrieve context for, in full (names and products as the user wrote them).' },
+                    focus: { type: 'string', enum: ['auto', 'documents', 'graph', 'segments'], description: 'auto (default) routes by the question; documents = policies and notes only; graph = named customers/products; segments = customer communities.' }
+                },
+                required: ['query']
+            },
+            get_weekly_report: {
+                type: 'object',
+                properties: { offset: { type: 'number', description: 'Weeks back: 1 = last week (default), 0 = this week so far, 2 = the week before last.' } }
             },
             setup_recurring_invoice: {
                 type: 'object',
@@ -382,8 +410,18 @@ class AIToolRegistryService {
                 return this._read(context, 'getExpenseWorkspace', organizationId);
             case 'get_compliance_workspace':
                 return this._read(context, 'getComplianceWorkspace', organizationId);
-            case 'get_knowledge_base':
-                return aiSemanticSearchService.search(organizationId, args.query || context.query || '');
+            case 'get_knowledge_base': {
+                const { searchKnowledgeAdvanced } = await import('../retrieval/docRetriever.js');
+                return searchKnowledgeAdvanced(organizationId, args.query || context.query || '', { llm: context.callLLM || null });
+            }
+            case 'retrieve_context': {
+                const { retrieveContext } = await import('../retrieval/retrieve.service.js');
+                const focus = args.focus || 'auto';
+                const include = focus === 'documents' ? { docs: true, graphLocal: false, graphGlobal: false }
+                    : focus === 'graph' ? { graphLocal: true }
+                        : focus === 'segments' ? { graphGlobal: true } : null;
+                return retrieveContext(organizationId, args.query || context.query || '', { llm: context.callLLM || null, context, include });
+            }
             case 'get_customer_insights':
                 return this._read(context, 'getCustomerPortfolio', organizationId);
             case 'get_customer_details': {
@@ -426,6 +464,32 @@ class AIToolRegistryService {
                 return { data: aiActionExecutorService.prepareAction('setup_recurring_invoice', args) };
             case 'get_growth_analysis':
                 return this.getGrowthAnalysis(organizationId, context);
+            case 'get_weekly_report': {
+                // Lazy import: the report service reads growth data through this registry.
+                const { getWeeklyReport } = await import('../reports/weeklyReport.service.js');
+                const { narrative, ageing, ...report } = await getWeeklyReport(organizationId, { offset: args.offset ?? 1, now: context.now instanceof Date ? context.now : clockNow() });
+                // Bucket bounds and calendar days as values, so every number the model
+                // may say ("31–60 days", "Dec 14–20") is traceable to tool data.
+                const buckets = [['d0_30', 1, 30], ['d31_60', 31, 60], ['d61_90', 61, 90], ['d90_plus', 91, null]];
+                const data = {
+                    ...report,
+                    week: { ...report.week, startDayOfMonth: Number(report.week.start.slice(8, 10)), endDayOfMonth: Number(report.week.end.slice(8, 10)) },
+                    overdueAgeing: buckets.map(([key, fromDays, toDays]) => ({ fromDays, toDays, amount: ageing[key] })),
+                    // Pre-formatted amounts: quote these instead of re-formatting numbers.
+                    display: (() => {
+                        let f;
+                        try { f = new Intl.NumberFormat('en-IN', { style: 'currency', currency: report.currency || 'INR', maximumFractionDigits: 0 }); } catch { f = null; }
+                        const m = (n) => (f ? f.format(Number(n || 0)) : String(n));
+                        const r = report.metrics;
+                        return {
+                            invoiced: m(r.invoiced.value), collected: m(r.collected.value), expenses: m(r.expenses.value), netCash: m(r.netCash.value),
+                            outstanding: m(r.outstanding), overdue: m(r.overdue.value), revenueAtRisk: r.revenueAtRisk === null ? null : m(r.revenueAtRisk),
+                            overdueAgeing: buckets.map(([key, fromDays, toDays]) => `${toDays ? `${fromDays}–${toDays}` : `${fromDays}+`} days: ${m(ageing[key])}`)
+                        };
+                    })()
+                };
+                return { data, meta: { source: 'get_weekly_report', generated_at: new Date().toISOString(), organization_id: organizationId, domain: 'reports' } };
+            }
             default:
                 throw new Error(`Unknown AI tool: ${toolId}`);
         }
@@ -437,7 +501,7 @@ class AIToolRegistryService {
      */
     async computeGrowthAnalysis(organizationId, context = {}) {
         const run = async () => {
-            const now = context.now instanceof Date ? context.now : new Date();
+            const now = context.now instanceof Date ? context.now : clockNow();
             const [orgContext, data] = await Promise.all([
                 this._read(context, 'getOrganizationContext', organizationId).catch(() => ({})),
                 loadGrowthData(organizationId, { now, messages: context.growthMessages ?? null })
@@ -519,7 +583,7 @@ class AIToolRegistryService {
      * relative to the invoice due date (the thing collections cares about).
      */
     async _getPaymentsWithInvoices(organizationId, { customerId = null, sinceDays = PATTERN_LOOKBACK_DAYS } = {}) {
-        const since = new Date(Date.now() - sinceDays * 24 * 60 * 60 * 1000).toISOString();
+        const since = new Date(clockNowMs() - sinceDays * 24 * 60 * 60 * 1000).toISOString();
         const rows = [];
         for (let from = 0; ; from += 1000) {
             let query = supabase
@@ -629,15 +693,15 @@ class AIToolRegistryService {
         let unavailableReason = null;
         if (/this\s+month|monthly/.test(normalizedQuery)) {
             periodType = 'current_calendar_month';
-            const currentMonth = new Date().toISOString().slice(0, 7);
+            const currentMonth = clockNow().toISOString().slice(0, 7);
             periods = periods.filter((period) => period === currentMonth);
         } else if (/last\s+month|previous\s+month/.test(normalizedQuery)) {
             periodType = 'previous_calendar_month';
-            const previousMonth = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
+            const previousMonth = new Date(Date.UTC(clockNow().getUTCFullYear(), clockNow().getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
             periods = periods.filter((period) => period === previousMonth);
         } else if (/this\s+quarter|quarter.to.date/.test(normalizedQuery)) {
             periodType = 'current_quarter_to_date';
-            const now = new Date();
+            const now = clockNow();
             const quarterStartMonth = Math.floor(now.getUTCMonth() / 3) * 3 + 1;
             const quarterStart = `${now.getUTCFullYear()}-${String(quarterStartMonth).padStart(2, '0')}`;
             const currentMonth = now.toISOString().slice(0, 7);

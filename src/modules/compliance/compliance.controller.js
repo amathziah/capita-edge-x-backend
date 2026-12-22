@@ -1,6 +1,7 @@
 import { supabase } from '../../core/database/supabase.js';
 import { APIError } from '../../core/middleware/errorHandler.js';
 import { parsePagination } from '../../core/utils/pagination.js';
+import { clockNow } from '../../core/clock/orgClock.js';
 
 export const getTasks = async (req, res) => {
     const { page, limit, offset } = parsePagination(req.query);
@@ -16,7 +17,7 @@ export const getTasks = async (req, res) => {
     if (error) throw new Error(error.message);
 
     // Auto-update overdue status
-    const today = new Date().toISOString().split('T')[0];
+    const today = clockNow().toISOString().split('T')[0];
     const updatedTasks = tasks.map(task => {
         if (task.status === 'pending' && task.due_date < today) {
             return { ...task, status: 'overdue' };

@@ -14,6 +14,7 @@
  * Customers contacted in the last week are left out of today's actions, so
  * the briefing moves on as the owner works through it.
  */
+import { clockNow } from '../../../core/clock/orgClock.js';
 import { supabase } from '../../../core/database/supabase.js';
 import aiToolRegistryService from '../workspace/toolRegistry.service.js';
 import aiReadModelService from '../workspace/readModel.service.js';
@@ -26,7 +27,34 @@ const RECENT_DAYS = 7;
 const headlineCache = new Map(); // `${orgId}:${date}:${signature}` → text
 
 const isoDate = (d) => d.toISOString().slice(0, 10);
-const money = (currency) => (n) => `${currency ? `${currency} ` : ''}${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+export const money = (currency) => {
+    let f = null;
+    try { f = new Intl.NumberFormat((currency || 'INR') === 'INR' ? 'en-IN' : 'en-GB', { style: 'currency', currency: currency || 'INR', maximumFractionDigits: 0 }); } catch { /* unknown code */ }
+    return (n) => (f ? f.format(Number(n || 0)) : `${currency} ${Math.round(Number(n || 0)).toLocaleString('en-IN')}`);
+};
+
+const AGENTS = [
+    { id: 'collections', name: 'Collections agent', role: 'Chases overdue invoices', goals: ['collect'], checks: ['overdue'] },
+    { id: 'retention', name: 'Retention agent', role: 'Spots customers drifting away', goals: ['protect', 'quiet'], checks: ['churnRisk', 'quietCustomers'] },
+    { id: 'growth', name: 'Growth agent', role: 'Finds upsell and recurring revenue', goals: ['expand', 'recurring'], checks: ['upsell', 'recurring'] },
+    { id: 'risk', name: 'Risk agent', role: 'Watches customer concentration', goals: ['concentration'], checks: ['concentration'] },
+    { id: 'compliance', name: 'Compliance agent', role: 'Tracks GST and TDS deadlines', goals: ['comply'], checks: [], alwaysOn: true }
+];
+
+/** Which agent found what today. Pure. */
+export function agentStatus(goals, checks) {
+    return AGENTS.map((a) => {
+        const enabled = a.alwaysOn || a.checks.some((c) => checks[c]?.enabled);
+        const mine = goals.filter((g) => a.goals.includes(g.id));
+        const actions = mine.reduce((s, g) => s + g.actions.length, 0);
+        const status = !enabled ? 'off' : actions ? 'action' : mine.length ? 'watch' : 'clear';
+        return {
+            id: a.id, name: a.name, role: a.role, status, actions,
+            goalIds: mine.map((g) => g.id),
+            finding: !enabled ? 'Turned off in your playbook' : mine[0]?.metric || 'Nothing needs attention'
+        };
+    });
+}
 
 const GOAL_META = {
     collect: { icon: 'cash', horizon: 'This week' },
@@ -34,11 +62,41 @@ const GOAL_META = {
     protect: { icon: 'shield', horizon: 'This month' },
     expand: { icon: 'growth', horizon: 'Next 2 weeks' },
     recurring: { icon: 'repeat', horizon: 'This month' },
-    concentration: { icon: 'balance', horizon: 'This quarter' }
+    concentration: { icon: 'balance', horizon: 'This quarter' },
+    comply: { icon: 'calendar', horizon: 'Next 10 days' }
 };
 
+const COMPLIANCE_WINDOW_DAYS = 10;
+
+/** Statutory deadlines that are overdue or due within the window. Pure. */
+export function complianceGoal(tasks = [], now = clockNow()) {
+    const today = isoDate(now);
+    const horizon = isoDate(new Date(now.getTime() + COMPLIANCE_WINDOW_DAYS * 86400000));
+    const open = (tasks || []).filter((t) => t && t.status !== 'completed' && t.due_date && t.due_date <= horizon)
+        .sort((a, b) => String(a.due_date).localeCompare(String(b.due_date)));
+    if (!open.length) return null;
+    const days = (d) => Math.round((Date.parse(`${d}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86400000);
+    const overdue = open.filter((t) => t.due_date < today);
+    return {
+        id: 'comply',
+        title: overdue.length ? 'File overdue tax returns' : 'Prepare for upcoming tax deadlines',
+        metric: overdue.length
+            ? `${overdue.length} filing(s) past the due date${open.length > overdue.length ? `, ${open.length - overdue.length} more due in ${COMPLIANCE_WINDOW_DAYS} days` : ''}`
+            : `${open.length} filing(s) due in the next ${COMPLIANCE_WINDOW_DAYS} days`,
+        lines: open.slice(0, 5).map((t) => {
+            const d = days(t.due_date);
+            const when = d < 0 ? `${-d} day(s) overdue` : d === 0 ? 'due today' : `due in ${d} day(s)`;
+            return `**${t.type}**: ${t.description || ''} (${when}, ${t.due_date}).`;
+        }),
+        target: overdue.length ? 'File today to stop late fees and interest.' : 'File before the due dates.',
+        impact: 0,
+        overdue: overdue.length > 0,
+        actions: []
+    };
+}
+
 /** Goals and actions from already-loaded inputs. Pure: exported for tests. */
-export function composeBriefing({ growth, overdue, allCustomers = [], recentlyContacted = new Set(), now = new Date(), playbook = null, orgProfile = {} }) {
+export function composeBriefing({ growth, overdue, allCustomers = [], recentlyContacted = new Set(), now = clockNow(), playbook = null, orgProfile = {}, compliance = [] }) {
     const currency = growth?.currency || overdue?.currency || 'INR';
     const checks = playbook?.checks || DEFAULT_CHECKS;
     const style = { tone: playbook?.tone, valueProposition: playbook?.valueProposition };
@@ -156,6 +214,10 @@ export function composeBriefing({ growth, overdue, allCustomers = [], recentlyCo
         });
     }
 
+    // Statutory deadlines: an overdue return outranks everything else.
+    const comply = complianceGoal(compliance, now);
+    if (comply) comply.overdue ? goals.unshift(comply) : goals.push(comply);
+
     for (const g of goals) Object.assign(g, GOAL_META[g.id] || {});
 
     const rr = growth?.runRate || null;
@@ -176,6 +238,7 @@ export function composeBriefing({ growth, overdue, allCustomers = [], recentlyCo
         actionCount: goals.reduce((s, g) => s + g.actions.length, 0),
         skippedAsDone,
         sources: growth?.sources || [],
+        agents: agentStatus(goals, checks),
         playbook: {
             configured: Boolean(playbook?.configured),
             tone: playbook?.tone || 'warm',
@@ -227,9 +290,9 @@ async function recentlyContactedCustomers(organizationId, now) {
  * Build today's briefing for an organization.
  * @param {object} opts { now, llm, refresh } — llm(prompt, opts) → text
  */
-export async function getDailyBriefing(organizationId, { now = new Date(), llm = null, refresh = false } = {}) {
+export async function getDailyBriefing(organizationId, { now = clockNow(), llm = null, refresh = false } = {}) {
     const readCache = new Map(); // one ledger read shared by both growth views
-    const [growthRes, fullAnalysis, overdueRes, recentlyContacted, playbook, orgConfig] = await Promise.all([
+    const [growthRes, fullAnalysis, overdueRes, recentlyContacted, playbook, orgConfig, compliance] = await Promise.all([
         aiToolRegistryService.getGrowthAnalysis(organizationId, { readCache }).catch(() => null),
         aiToolRegistryService.computeGrowthAnalysis(organizationId, { readCache }).catch(() => null),
         aiReadModelService.getOverdueReceivables(organizationId).catch(() => null),
@@ -237,12 +300,16 @@ export async function getDailyBriefing(organizationId, { now = new Date(), llm =
         playbookService.getSafe(organizationId),
         supabase.from('organization_configs').select('payment_instructions, upi_id')
             .eq('organization_id', organizationId).maybeSingle()
-            .then(({ data }) => data || {}, () => ({}))
+            .then(({ data }) => data || {}, () => ({})),
+        supabase.from('compliance_tasks').select('type, description, due_date, status, priority')
+            .eq('organization_id', organizationId).neq('status', 'completed').order('due_date', { ascending: true }).limit(50)
+            .then(({ data }) => data || [], () => [])
     ]);
     const briefing = composeBriefing({
         growth: growthRes?.data || null, overdue: overdueRes?.data || null,
         allCustomers: fullAnalysis?.customers || [], recentlyContacted, now, playbook,
-        orgProfile: { paymentInstructions: orgConfig.payment_instructions || '', upiId: orgConfig.upi_id || '' }
+        orgProfile: { paymentInstructions: orgConfig.payment_instructions || '', upiId: orgConfig.upi_id || '' },
+        compliance
     });
 
     // One headline per org per day while the goals stay the same: about one model call a day.

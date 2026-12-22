@@ -1,3 +1,4 @@
+import { clockNow } from '../../../core/clock/orgClock.js';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import aiReadModelService from '../workspace/readModel.service.js';
@@ -38,7 +39,7 @@ function loadFixtureMessages() {
 }
 
 /** Attach customer ids and ages to raw messages. Unmatched names are dropped. */
-export function matchMessagesToCustomers(rawMessages = [], customers = [], now = new Date()) {
+export function matchMessagesToCustomers(rawMessages = [], customers = [], now = clockNow()) {
     const byName = new Map(customers.map((c) => [String(c.name || '').trim().toLowerCase(), c]));
     return rawMessages
         .map((m) => {
@@ -73,7 +74,7 @@ async function safeRows(table, organizationId, orderBy) {
  * Load everything the growth graph needs for one organisation.
  * `options.messages` overrides the mock inbox (tests); `options.env` overrides process.env.
  */
-export async function loadGrowthData(organizationId, { now = new Date(), messages = null, env = process.env } = {}) {
+export async function loadGrowthData(organizationId, { now = clockNow(), messages = null, env = process.env } = {}) {
     const [customers, invoices, items, products, payments, recurring] = await Promise.all([
         aiReadModelService.getAllOrganizationRows('customers', organizationId),
         aiReadModelService.getAllOrganizationRows('invoices', organizationId, 'createdAt'),

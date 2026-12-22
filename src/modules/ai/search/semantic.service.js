@@ -1,12 +1,12 @@
 import crypto from 'crypto';
 import { supabase } from '../../../core/database/supabase.js';
 import circuitBreakerService from '../../../core/services/circuitBreaker.service.js';
+import { chunkDocument, CHUNKER_VERSION } from '../retrieval/chunker.js';
 
 const EMBEDDING_MODEL = 'gemini-embedding-001';
 const EMBEDDING_DIMENSIONS = 768;
-const CHUNK_SIZE = 1200;
-const CHUNK_OVERLAP = 160;
 const MAX_RESULTS = 8;
+const CONTEXT_MAX_DOC_CHARS = 12000;
 
 /**
  * Organization-scoped hybrid retrieval for business knowledge.
@@ -21,6 +21,7 @@ class AISemanticSearchService {
 
     _documentHash(entry) {
         return crypto.createHash('sha256').update(JSON.stringify({
+            chunker: CHUNKER_VERSION, // a new chunker re-chunks on the next reindex
             title: entry.title || '',
             category: entry.category || '',
             content: entry.content || '',
@@ -28,23 +29,27 @@ class AISemanticSearchService {
         })).digest('hex');
     }
 
-    _splitIntoChunks(text) {
-        const normalized = String(text || '').replace(/\s+/g, ' ').trim();
-        if (!normalized) return [];
+    /** Structure-aware chunks with contextual headers (see retrieval/chunker.js). */
+    _chunk(entry) {
+        return chunkDocument({ title: entry.title, category: entry.category, content: entry.content, tags: entry.tags || [] });
+    }
 
-        const chunks = [];
-        let start = 0;
-        while (start < normalized.length) {
-            let end = Math.min(start + CHUNK_SIZE, normalized.length);
-            if (end < normalized.length) {
-                const boundary = normalized.lastIndexOf(' ', end);
-                if (boundary > start + Math.floor(CHUNK_SIZE * 0.65)) end = boundary;
-            }
-            chunks.push(normalized.slice(start, end).trim());
-            if (end >= normalized.length) break;
-            start = Math.max(start + 1, end - CHUNK_OVERLAP);
-        }
-        return chunks;
+    /**
+     * Optional contextual retrieval (Anthropic, 2024): the model writes one
+     * sentence situating each chunk in its document; it is prepended to the
+     * chunk before embedding and keyword indexing. Off unless an llm is passed.
+     */
+    async _situate(entry, chunks, llm) {
+        if (!llm || chunks.length < 2) return chunks.map(() => '');
+        const doc = String(entry.content || '').slice(0, CONTEXT_MAX_DOC_CHARS);
+        const listing = chunks.map((c, i) => `[${i + 1}] ${c.text.slice(0, 500)}`).join('\n');
+        const prompt = `<document title="${String(entry.title || '').replace(/"/g, "'")}">\n${doc}\n</document>\n\nChunks of this document:\n${listing}\n\nFor each chunk write ONE short sentence that situates it within the document (what it is about and which part it belongs to), to improve search retrieval. Do not add facts that are not in the document. Return ONLY a JSON array of ${chunks.length} strings in chunk order.`;
+        try {
+            const raw = await llm(prompt, { maxTokens: 60 * chunks.length + 100 });
+            const arr = JSON.parse(String(raw).replace(/^[^\[]*/, '').replace(/[^\]]*$/, ''));
+            if (Array.isArray(arr) && arr.length === chunks.length) return arr.map((x) => String(x || '').replace(/\s+/g, ' ').slice(0, 240));
+        } catch { /* fall back to code headers only */ }
+        return chunks.map(() => '');
     }
 
     async _embedTexts(texts, taskType) {
@@ -91,7 +96,7 @@ class AISemanticSearchService {
         return embeddings;
     }
 
-    async indexEntry(entry, organizationId) {
+    async indexEntry(entry, organizationId, { llm = null } = {}) {
         if (!organizationId || !entry?.id || !entry?.content) {
             throw new Error('Knowledge entry id, content, and organization are required for indexing.');
         }
@@ -110,11 +115,12 @@ class AISemanticSearchService {
             return { indexed: false, reason: 'unchanged', chunks: current.length };
         }
 
-        const header = [entry.title, entry.category, ...(entry.tags || [])].filter(Boolean).join('\n');
-        const chunks = this._splitIntoChunks(entry.content);
-        const texts = chunks.map(chunk => `${header}\n\n${chunk}`);
+        const chunks = this._chunk(entry);
+        const situated = await this._situate(entry, chunks, llm);
+        // What is embedded and keyword-indexed: contextual header (+ model context) + passage.
+        const texts = chunks.map((c, i) => (situated[i] ? `${c.header}\nContext: ${situated[i]}\n\n${c.text}` : c.embedText));
         const vectors = await this._embedTexts(texts, 'RETRIEVAL_DOCUMENT');
-        const rows = chunks.map((content, chunkIndex) => ({
+        const rows = texts.map((content, chunkIndex) => ({
             organization_id: organizationId,
             business_knowledge_id: entry.id,
             chunk_index: chunkIndex,
@@ -144,7 +150,7 @@ class AISemanticSearchService {
         return { indexed: true, chunks: rows.length };
     }
 
-    async reindexOrganization(organizationId, { entryId } = {}) {
+    async reindexOrganization(organizationId, { entryId, llm = null } = {}) {
         if (!organizationId) throw new Error('Organization is required.');
         let query = supabase
             .from('business_knowledge')
@@ -157,7 +163,7 @@ class AISemanticSearchService {
 
         const results = [];
         for (const entry of entries || []) {
-            results.push({ id: entry.id, ...(await this.indexEntry(entry, organizationId)) });
+            results.push({ id: entry.id, ...(await this.indexEntry(entry, organizationId, { llm })) });
         }
         return {
             processed: results.length,

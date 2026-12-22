@@ -1,3 +1,4 @@
+import { clockNow } from '../../../core/clock/orgClock.js';
 import { toDecimal } from '../../../core/lib/financialMath.js';
 import { CUSTOMER_HEALTH } from '../../../core/config/constants.js';
 import { getInvoiceAmounts, resolveDocumentStatus, resolveInvoiceStatus } from '../../invoices/invoiceStatus.service.js';
@@ -69,7 +70,7 @@ const isoDate = (d) => d.toISOString().slice(0, 10);
  * @param {object} data   { customers, invoices, items, products, payments, recurring, messages }
  * @param {object} opts   { now: Date, currency: string, sources: [] }
  */
-export function analyzeGrowth(data = {}, { now = new Date(), currency = 'INR', sources = [] } = {}) {
+export function analyzeGrowth(data = {}, { now = clockNow(), currency = 'INR', sources = [] } = {}) {
     const customers = data.customers || [];
     const graph = buildKnowledgeGraph({
         customers,

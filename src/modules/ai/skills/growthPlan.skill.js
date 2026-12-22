@@ -36,7 +36,11 @@ async function plan() {
     };
 }
 
-const fmtMoney = (currency) => (n) => `${currency ? `${currency} ` : ''}${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+const fmtMoney = (currency) => {
+    let f = null;
+    try { f = new Intl.NumberFormat((currency || 'INR') === 'INR' ? 'en-IN' : 'en-GB', { style: 'currency', currency: currency || 'INR', maximumFractionDigits: 0 }); } catch { /* unknown code */ }
+    return (n) => (f ? f.format(Number(n || 0)) : `${currency} ${Math.round(Number(n || 0)).toLocaleString('en-IN')}`);
+};
 
 function outreachKindFor(customer) {
     const kinds = new Set((customer.signals || []).map((s) => s.kind));

@@ -63,3 +63,47 @@ curl -sSfL -o $R/ibm_accounts_receivable/accts_recv_ibm.csv https://raw.githubus
 - Debenedetti, E. et al. (2024). AgentDojo: A Dynamic Environment to Evaluate Prompt Injection Attacks and Defenses for LLM Agents. NeurIPS Datasets and Benchmarks.
 - Zhu, F. et al. (2021). TAT-QA: A Question Answering Benchmark on a Hybrid of Tabular and Textual Content in Finance. ACL.
 - IBM Watson Analytics sample datasets (accounts receivable), as packaged in bcBusinessStats/data1135.
+
+## Demo organization seed (real data)
+
+A separate demo organization is seeded from two of these datasets, so the
+agents run on real business behaviour instead of hand-made samples.
+
+| Step | Command |
+|---|---|
+| Build the seed (needs `pandas`, `openpyxl`) | `python -I research/datasets/build_demo_seed.py` → `research/datasets/out/demo_seed.json` |
+| Create the demo login + org and insert | `node scripts/seed-demo-org.mjs` |
+| Remove everything the seed created | `node scripts/seed-demo-org.mjs --delete` |
+
+The demo company is an Indian giftware wholesaler, GST-registered in Karnataka. Sales are
+real; everything downstream of sales is computed from them, so the books reconcile.
+
+- **Sales (real rows)**: UCI Online Retail II invoices, line items, quantities, prices and
+  products from the dataset's last 12 months. Cancellations, returns, fees, postage, rows
+  without a customer and invoices over £20,000 are dropped. 45 customers with ≥3 invoices
+  are sampled with a fixed seed, stratified by recency (20 active, 12 slowing, 13 lapsed).
+- **Recent**: dates move forward by whole weeks (weekday and seasonality kept; the real
+  pre-Christmas peak lands in Sep–Nov) so the last invoice is two days before the build date.
+- **Rupees + GST**: price × ₹105/£ is the taxable value, plus 18% GST (CGST+SGST for
+  Karnataka buyers, IGST for other states). UCI countries map to Indian states (UK, the
+  home market, = Karnataka); each customer's notes keep the source country.
+- **Payments (real timing)**: each customer follows one IBM AR customer's `DaysToSettle`
+  sequence on net-30 terms; payments that would land after the build date haven't happened.
+- **Expenses (derived monthly from the sales)**: stock purchases at 58% of a smoothed
+  forecast of sales (last/this/next month), freight 2.4%, packaging 1.1%, marketing 1.8%,
+  fixed rent (TDS 194-I), salaries + seasonal Oct–Dec staff (TDS 192), utilities, software,
+  quarterly CA retainer (TDS 194J), bank charges. Purchases carry 18% GST claimed as ITC.
+- **Compliance (derived from the books)**: GSTR-1 (11th) and GSTR-3B (20th) with output GST,
+  ITC and net payable; TDS deposits (7th; March → 30 April); quarterly 24Q/26Q; advance tax
+  (15 Jun/Sep/Dec/Mar on estimated profit); ITR. Past deadlines are filed (March's GSTR-3B
+  4 days late with the late fee); last month's GSTR-3B is still open, so it shows as overdue
+  and Today's plan puts it first.
+- Customers are named by real UCI ID and city; emails use the reserved `example.com` domain.
+  Every invoice's `notes` records its source invoice, original date and settle days.
+- The run is recorded in `research/datasets/out/demo_org_manifest.json` (git-ignored;
+  holds the demo password). `--delete` only removes the org whose id and name match it.
+
+Current seed (built 2026-12-23): 45 customers, 300 products, 269 invoices (19 Dec 2025 – 17 Dec
+2026), 4,939 line items, 245 payments; ₹1.02 Cr sales ex-GST (₹1.20 Cr with GST), 4 overdue
+(₹1,44,741). 195 expenses (₹85.2 L ex-GST; monthly expenses vs sales correlation 0.72;
+16.4% net margin). 55 compliance tasks: 48 filed, 6 upcoming, 1 overdue.

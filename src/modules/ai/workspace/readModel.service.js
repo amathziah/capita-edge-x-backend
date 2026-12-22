@@ -1,3 +1,4 @@
+import { clockNow } from '../../../core/clock/orgClock.js';
 import { supabase } from '../../../core/database/supabase.js';
 import { toDecimal } from '../../../core/lib/financialMath.js';
 import analyticsService from '../../analytics/analytics.service.js';
@@ -17,7 +18,7 @@ function getMonthKey(date) {
     return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
-function getRecentMonthKeys(count = 3, now = new Date()) {
+function getRecentMonthKeys(count = 3, now = clockNow()) {
     return Array.from({ length: count }, (_, index) => {
         const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (count - index - 1), 1));
         return getMonthKey(date);
@@ -333,7 +334,7 @@ class AIReadModelService {
             this.getOrganizationContext(organizationId),
             this.getAllOrganizationRows('payments', organizationId, 'date')
         ]);
-        const now = new Date();
+        const now = clockNow();
         const currentMonth = getMonthKey(now);
         const recentMonths = getRecentMonthKeys(3, now);
         const summary = {
@@ -408,7 +409,7 @@ class AIReadModelService {
             this.getOrganizationContext(organizationId),
             this.getAllOrganizationRows('expenses', organizationId, 'date')
         ]);
-        const now = new Date();
+        const now = clockNow();
         const currentMonth = getMonthKey(now);
         const recentMonths = getRecentMonthKeys(3, now);
         const quarterStartMonth = Math.floor(now.getUTCMonth() / 3) * 3 + 1;
@@ -497,7 +498,7 @@ class AIReadModelService {
         const dueTime = (task) => (task.due_date ? new Date(task.due_date).getTime() : Number.POSITIVE_INFINITY);
         const tasks = [...rawTasks].sort((a, b) => dueTime(a) - dueTime(b));
 
-        const today = new Date();
+        const today = clockNow();
         const endOfWeek = new Date(today);
         endOfWeek.setDate(today.getDate() + 7);
         const endOfMonthWindow = new Date(today.getTime() + 30 * 24 * 60 * 60 * 1000);

@@ -1,3 +1,4 @@
+import { clockNowMs } from '../../../core/clock/orgClock.js';
 import { toDecimal } from '../../../core/lib/financialMath.js';
 
 /**
@@ -257,7 +258,7 @@ function _computeDaysOverdue(dueDate) {
     if (!dueDate) return 0;
     const due = new Date(dueDate).getTime();
     if (!Number.isFinite(due)) return 0;
-    return Math.max(0, Math.floor((Date.now() - due) / (24 * 3600 * 1000)));
+    return Math.max(0, Math.floor((clockNowMs() - due) / (24 * 3600 * 1000)));
 }
 
 function _summarise(invoices, drafts) {

@@ -46,6 +46,7 @@ router.get('/ai/traces/:traceId', metaLimiter, asyncHandler(aiController.getTrac
 router.post('/ai/knowledge/reindex', aiLimiter, asyncHandler(aiController.reindexKnowledge));
 router.get('/ai/playbook', metaLimiter, asyncHandler(aiController.getPlaybook)); // Owner's business playbook
 router.put('/ai/playbook', metaLimiter, asyncHandler(aiController.savePlaybook));
+router.get('/ai/reports/weekly', aiLimiter, asyncHandler(aiController.getWeeklyReport)); // AI weekly report (≈1 model call per org per week)
 router.get('/ai/briefing', aiLimiter, asyncHandler(aiController.getDailyBriefing)); // Control Room daily plan (≈1 model call per org per day)
 router.get('/ai/brain', metaLimiter, asyncHandler(aiController.getCompanyBrain)); // Company brain: knowledge graph view (read-only, no LLM)
 router.post('/ai/actions/execute', aiLimiter, asyncHandler(aiController.executeAction));

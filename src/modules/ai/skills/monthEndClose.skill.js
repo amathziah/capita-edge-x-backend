@@ -1,3 +1,4 @@
+import { clockNow } from '../../../core/clock/orgClock.js';
 import { toDecimal } from '../../../core/lib/financialMath.js';
 
 /**
@@ -10,7 +11,7 @@ const SKILL_ID = 'month_end_close';
 
 function getPeriod(context = {}) {
     const query = String(context.query || '');
-    const now = new Date();
+    const now = clockNow();
     if (/last\s+(?:three|3)\s+months/i.test(query)) {
         return { type: 'rolling3', label: 'Last three calendar months' };
     }

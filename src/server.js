@@ -8,6 +8,7 @@ import { fileURLToPath } from 'url';
 
 import { errorHandler, notFoundHandler } from './core/middleware/errorHandler.js';
 import { authenticateUser } from './core/middleware/auth.js';
+import { orgClockMiddleware } from './core/clock/orgClock.js';
 import { sanitizeInput } from './core/middleware/validation.js';
 import redisService from './core/services/redis.service.js';
 
@@ -76,7 +77,8 @@ export const createApp = () => {
             err.statusCode = 403;
             return callback(err, false);
         },
-        credentials: true
+        credentials: true,
+        exposedHeaders: ['X-Data-As-Of', 'X-Org-Currency']
     }));
 
     app.use(express.json({ limit: '50mb' }));
@@ -110,6 +112,8 @@ export const createApp = () => {
         if (req.path.includes('/auth/verify-otp')) return next();
         authenticateUser(req, res, next);
     });
+    // Org clock: demo orgs seeded from historical data read it "as of" their dataset's last day.
+    app.use('/api/', orgClockMiddleware);
 
     // Mount Routes
     app.use('/api/auth', authRoutes);

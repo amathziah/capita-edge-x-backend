@@ -1,4 +1,5 @@
 import { toDecimal } from '../../core/lib/financialMath.js';
+import { clockNow } from '../../core/clock/orgClock.js';
 
 const LEGACY_TO_CANONICAL_STATUS = {
     pending: 'sent',
@@ -76,7 +77,7 @@ export const resolveCollectionStatus = (invoice = {}) => {
     const dueDate = invoice.dueDate || invoice.due_date || invoice.date || invoice.issue_date;
     if (!dueDate) return 'current';
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = clockNow().toISOString().split('T')[0];
     const dueStr = new Date(dueDate).toISOString().split('T')[0];
     if (dueStr < todayStr) return 'overdue';
     if (dueStr === todayStr) return 'due_today';
@@ -87,7 +88,7 @@ export const getDaysOverdue = (invoice = {}) => {
     if (resolveCollectionStatus(invoice) !== 'overdue') return 0;
     const dueDate = invoice.dueDate || invoice.due_date || invoice.date || invoice.issue_date;
     if (!dueDate) return 0;
-    const diff = Date.now() - new Date(dueDate).getTime();
+    const diff = clockNow().getTime() - new Date(dueDate).getTime();
     return Math.max(Math.floor(diff / 86400000), 0);
 };
 

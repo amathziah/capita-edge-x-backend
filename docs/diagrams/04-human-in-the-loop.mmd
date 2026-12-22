@@ -1,0 +1,19 @@
+sequenceDiagram
+    autonumber
+    participant A as Agent / tool loop
+    participant X as Action API + executor
+    actor U as Owner
+    participant DB as Supabase
+    participant E as Email
+    participant M as Memory
+
+    A->>X: prepareAction(send_reminder, args)
+    X-->>A: approval_required + preview (no writes)
+    A-->>U: approval card with the full email
+    U->>U: edit subject or body (optional)
+    U->>X: POST /ai/actions/execute {approved: true}
+    X->>DB: re-check invoice is still collectible,<br/>recipient = email on file
+    X->>E: send (HTML-escaped body)
+    X->>DB: log (one outreach per customer, kind, week)
+    X->>M: feedback: approved / edited / rejected
+    M-->>A: procedural memory used next time

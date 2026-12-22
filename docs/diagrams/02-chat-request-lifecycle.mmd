@@ -1,0 +1,35 @@
+sequenceDiagram
+    autonumber
+    actor U as Owner
+    participant API as Chat controller
+    participant O as Orchestrator
+    participant R as Intent router
+    participant M as Memory
+    participant G as Gemini
+    participant T as Tools
+    participant C as Critic
+
+    U->>API: question (+ conversationId)
+    API->>API: auth · rate limit · cache check · reserve quota
+    API->>O: processQuery(query, context)
+    O->>R: classify(query)
+    R-->>O: intent, domain, skill?, confidence
+    alt skill (confidence ≥ 0.7)
+        O->>T: skill steps (tools in parallel)
+        O->>G: LLM steps (drafts, plan wording)
+        O-->>U: skill card, stops at the approval gate
+    else tool loop
+        O->>M: recall relevant memories
+        loop up to 8 turns
+            O->>G: system prompt + history + 26 tool declarations
+            G-->>O: function calls
+            O->>T: run calls in parallel (memoised reads)
+            T-->>O: {data, meta}
+        end
+        G-->>O: final text (streamed over SSE)
+        O->>O: grounded override for cash, expense and overdue answers
+        O->>C: verify(text, evidence)
+        C-->>O: ok / hallucinations
+        O-->>U: answer + citations + optional approval card
+    end
+    API->>API: record usage · persist messages · refund quota on error

@@ -1,0 +1,47 @@
+flowchart TB
+    subgraph D["Your data"]
+        direction TB
+        INV["Invoices & payments"]
+        CUS["Customers & products"]
+        EXP["Expenses"]
+        CAL["GST / TDS calendar"]
+        INBOX["Customer messages"]
+    end
+
+    subgraph B["Shared brain"]
+        direction TB
+        KG["Knowledge graph<br/>customer → invoice → product"]
+        GA["Growth analysis<br/>run rate · churn · expansion<br/>(from the graph)"]
+        PB["AI playbook<br/>owner's rules & tone"]
+        MEM["Memory"]
+    end
+
+    subgraph A["Agents"]
+        direction TB
+        COL["Collections<br/>chases overdue invoices"]
+        RET["Retention<br/>spots drifting customers"]
+        GRO["Growth<br/>upsell & recurring revenue"]
+        RISK["Risk<br/>customer concentration"]
+        COMP["Compliance<br/>GST & TDS deadlines"]
+        REP["Reporting<br/>weekly report"]
+    end
+
+    subgraph O["What you get"]
+        direction TB
+        PLAN["Today's plan<br/>ranked goals + drafts"]
+        WR["Weekly report"]
+        CHATA["Cited chat answers"]
+    end
+
+    subgraph H["You stay in control"]
+        direction LR
+        APP{"Approve · edit · reject"}
+        EX["Executor"]
+        CUST["Customer email"]
+        APP -->|approved| EX --> CUST
+    end
+
+    D --> B
+    B --> A
+    A --> O
+    O -->|drafts| H

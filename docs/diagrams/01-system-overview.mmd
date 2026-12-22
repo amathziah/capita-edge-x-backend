@@ -1,0 +1,48 @@
+flowchart TB
+    subgraph FE["Frontend · React"]
+        direction TB
+        CR["Control Room<br/>Today · AI team · Overview · Weekly report · Brain"]
+        CHAT["Chat (SSE streaming)"]
+        SET["AI playbook settings"]
+    end
+
+    GUARD["Request guard<br/>auth · org clock · rate limit · cache · quota reserve"]
+
+    subgraph RUN["Agent runtime · Express"]
+        direction LR
+        ORCH["Orchestrator"] --> ROUTER{"Intent router"}
+        ROUTER -->|data question| LOOP["Tool loop<br/>Gemini function calling ≤8 turns"]
+        ROUTER -->|playbook| SKILLS["Skills<br/>collections · month-end ·<br/>cash shortfall · growth plan"]
+        LOOP --> CRITIC["Critic"]
+        SKILLS --> CRITIC
+        AGENTS["Agent team<br/>daily briefing + weekly report"]
+    end
+
+    subgraph BRAIN["Shared brain"]
+        direction TB
+        TOOLS["26 tools<br/>read models + approval-gated actions"]
+        KG["Knowledge graph<br/>built per request"]
+        RAG["Retrieval<br/>hybrid RAG + GraphRAG"]
+        MEM["Long-term memory"]
+        PB["AI playbook"]
+    end
+
+    APPROVE{"Owner approves"} --> EXEC["Action executor<br/>re-validates, then writes / emails"]
+
+    subgraph DATA["Supabase Postgres + pgvector"]
+        direction TB
+        LEDGER[("Ledger<br/>invoices · payments · expenses ·<br/>customers · products · compliance")]
+        VEC[("Knowledge chunks<br/>HNSW + full-text")]
+        AIM[("AI state<br/>memories · traces · usage · chats")]
+    end
+
+    GEM["Gemini 2.5 Flash → Flash-Lite → 2.0 Flash<br/>gemini-embedding-001"]
+
+    FE --> GUARD --> RUN
+    RUN --> BRAIN
+    BRAIN --> DATA
+    RUN -->|action preview| APPROVE
+    EXEC --> DATA
+    EXEC -.->|feedback becomes memory| MEM
+    RUN -.-> GEM
+    RAG -.-> GEM

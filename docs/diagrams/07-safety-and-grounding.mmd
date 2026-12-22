@@ -1,0 +1,11 @@
+flowchart LR
+    IN["Question"] --> SG{"Scope guard"}
+    SG -->|unsupported| FIX["Fixed reply"]
+    SG -->|ok| AG["Agent: tools · skills · retrieval"]
+    AG --> NUM["Numbers from code<br/>(digit-free model summaries)"]
+    AG --> CIT["Citations<br/>D# G# C# M#"]
+    NUM --> CR{"Critic<br/>evidence check"}
+    CIT --> CR
+    CR -->|ok| OUT["Answer"]
+    CR -->|flags| WARN["Answer + grounding warning"]
+    AG --> ACT["Action preview"] --> APP{"Owner approves"} --> EXE["Executor re-validates"]

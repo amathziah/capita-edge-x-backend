@@ -1,0 +1,7 @@
+flowchart LR
+    DOC["business_knowledge row"] --> P["Parse blocks<br/>headings · lists · tables"]
+    P --> S["Pack whole sections<br/>~320 tokens (max 480)<br/>sentence/row-aligned splits"]
+    S --> H["Contextual header<br/>Document · Category · Section · Part i of n"]
+    H --> CTX["LLM situating sentence<br/>(contextual retrieval)"]
+    CTX --> EMB["gemini-embedding-001<br/>768 dims"]
+    EMB --> IDX[("business_knowledge_chunks<br/>HNSW + tsvector")]

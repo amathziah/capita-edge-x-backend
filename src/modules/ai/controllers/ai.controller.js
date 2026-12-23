@@ -36,4 +36,4 @@ export {
     deleteMemory
 } from './research.controller.js';
 
-export { getCompanyBrain, getDailyBriefing, getPlaybook, savePlaybook, getWeeklyReport } from './growth.controller.js';
+export { getCompanyBrain, getDailyBriefing, getPlaybook, savePlaybook, getWeeklyReport, getGraphState, syncGraph, searchGraph, getGraphEntity, getGraphPath } from './growth.controller.js';

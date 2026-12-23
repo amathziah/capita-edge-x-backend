@@ -8,7 +8,7 @@ The design rests on three rules:
 2. **Nothing happens without approval.** Agents only propose. A tool that would change data or send an email returns a preview; the real action runs only after the owner presses Approve.
 3. **Every claim has a source.** Answers cite ledger tools, policy documents `[D#]`, graph facts `[G#]`, customer communities `[C#]` or memories `[M#]`. A critic pass checks the answer against the evidence.
 
-Stack: Express (Node 20), Supabase Postgres with pgvector, Gemini 2.5 Flash with a fallback chain, and React + Vite on the frontend. No agent framework: the orchestration code is short enough to read and test directly.
+Stack: Express (Node 20), Supabase Postgres with pgvector, Neo4j AuraDB for the knowledge graph, Gemini 2.5 Flash with a fallback chain, and React + Vite on the frontend. No agent framework: the orchestration code is short enough to read and test directly.
 
 Diagram sources are in [`diagrams/`](diagrams/), next to rendered SVGs. A print version of this document is in [`ai-agentic-architecture.pdf`](ai-agentic-architecture.pdf).
 
@@ -39,7 +39,7 @@ flowchart TB
 
     subgraph BRAIN["Shared brain"]
         direction TB
-        TOOLS["26 tools<br/>read models + approval-gated actions"]
+        TOOLS["27 tools<br/>read models + approval-gated actions"]
         KG["Knowledge graph<br/>built per request"]
         RAG["Retrieval<br/>hybrid RAG + GraphRAG"]
         MEM["Long-term memory"]
@@ -73,7 +73,7 @@ flowchart TB
 | Org clock | `core/clock/orgClock.js` | Puts the org's "today" and currency in AsyncLocalStorage; sends `X-Data-As-Of` / `X-Org-Currency` |
 | Orchestrator | `core/orchestrator.service.js` | Routes each request, runs the tool loop or a skill, meters usage, traces each stage |
 | Intent router | `intent/router.service.js` | Cheap classifier (Flash-Lite) with a regex fallback: data question, skill, conversational, unsupported |
-| Tools | `workspace/toolRegistry.service.js` | 26 tools, each returning `{data, meta}`; reads are memoised per request |
+| Tools | `workspace/toolRegistry.service.js` | 27 tools, each returning `{data, meta}`; reads are memoised per request |
 | Skills | `skills/*.skill.js` | Multi-step playbooks with tool, LLM, approval and mutation steps |
 | Agent team | `growth/dailyBriefing.service.js` | Five agents turn the ledger into today's goals and draft actions |
 | Retrieval | `retrieval/*` | Structured chunking, query planning, hybrid search with fusion and rerank, GraphRAG |
@@ -109,7 +109,7 @@ sequenceDiagram
     else tool loop
         O->>M: recall relevant memories
         loop up to 8 turns
-            O->>G: system prompt + history + 26 tool declarations
+            O->>G: system prompt + history + 27 tool declarations
             G-->>O: function calls
             O->>T: run calls in parallel (memoised reads)
             T-->>O: {data, meta}
@@ -306,7 +306,58 @@ Community reports and graph facts are written by code from the ledger, so the nu
 
 ---
 
-## 6. Safety and grounding
+## 6. Stored knowledge graph (Neo4j)
+
+The analytics graph in section 3 is rebuilt in memory per request. Alongside it, the whole ledger is kept as a persisted graph in Neo4j AuraDB. Agents use it for cross-domain questions ("what did we spend with the courier partner", "what happened in November", "how is this vendor connected to that customer").
+
+```mermaid
+flowchart LR
+    subgraph SRC["Supabase (read-only)"]
+        direction TB
+        L1["customers · invoices · items · products"]
+        L2["payments · expenses · compliance · recurring"]
+    end
+
+    subgraph SYNC["Sync service"]
+        direction TB
+        B["Build typed graph<br/>(pure function, stable keys)"]
+        D["Diff against stored hashes"]
+        W["Write only changes<br/>upsert / delete"]
+        B --> D --> W
+    end
+
+    subgraph NEO["Neo4j AuraDB"]
+        direction TB
+        N["(:KGNode:Customer | Vendor | Invoice | Month | Filing …)<br/>BOUGHT · PAID_TO · SETTLES · DUE_IN · SUPPLIED_TO …"]
+        IDX["Uniqueness (org, key) · full-text on labels"]
+    end
+
+    subgraph USE["Agent use"]
+        direction TB
+        T["explore_knowledge_graph<br/>entity facts · k-hop · shortest path"]
+        R["retrieve_context<br/>G# facts for vendors, places, months, filings"]
+    end
+
+    WRITE["Ledger write<br/>(debounced 3 s)"] --> SYNC
+    SRC --> SYNC
+    SYNC --> NEO
+    NEO --> USE
+```
+
+| Part | What it does |
+|---|---|
+| Ontology | 15 node types (customer, invoice, product, payment, vendor, expense, filing, month, state, city, categories, …) and 17 relationship types |
+| Freshness | stores stable facts only; "overdue" is computed at read time from the due date and the org clock |
+| Incremental sync | content hashes per node and edge; a re-sync with no ledger change writes nothing |
+| Privacy | `KG_SYNC_ORGS` allowlist; nothing is copied to the external store unless the org is enabled |
+| Portability | the same interface also runs on Postgres (migration included, recursive-CTE traversal) |
+
+Demo company: 2,499 nodes and 10,667 relationships. The first sync takes 16 s; a re-sync with no changes takes 6 s and writes nothing.
+
+
+---
+
+## 7. Safety and grounding
 
 ```mermaid
 flowchart LR
@@ -330,15 +381,16 @@ flowchart LR
 
 ---
 
-## 7. Evaluation
+## 8. Evaluation
 
-`npm run test:eval` runs 77 offline tests with no network calls:
+`npm run test:eval` runs 87 offline tests with no network calls:
 
 | Suite | Checks |
 |---|---|
 | `retrieval.test.mjs` | chunk integrity, BM25 MRR / recall@1 for structured vs legacy chunks (16 QA pairs), RRF, MMR, rerank safety, GraphRAG fixture, knowledge-base contract |
 | `growth.test.mjs` | run rate, churn, expansion and recurring, with hand-computed numbers |
 | `weeklyReport.test.mjs` | weekly metrics, ageing and highlights |
+| `knowledgeGraph.test.mjs` | graph builder, incremental diff sync, entity linking, shortest path, read-time facts, sync allowlist |
 | `orgClock.test.mjs` | as-of clock, currency formatting, compliance goal and agent status |
 | `cases.mjs` | routing and grounding cases; live cases run with a model key |
 
@@ -346,9 +398,9 @@ Measured retrieval result on the demo policy documents: recall@1 rose from 14/16
 
 ---
 
-## 8. Data model used by the AI
+## 9. Data model used by the AI
 
-No schema changes were needed for the agentic features. Everything uses existing tables:
+No schema changes were needed for the agentic features. Everything uses existing Supabase tables, and the stored knowledge graph lives in Neo4j:
 
 | Table | Used for |
 |---|---|
@@ -362,17 +414,18 @@ No schema changes were needed for the agentic features. Everything uses existing
 
 ---
 
-## 9. Code map
+## 10. Code map
 
 ```
 src/modules/ai/
   core/          orchestrator, critic, structured tasks, runtime (breakers, token bucket)
   intent/        intent router
-  workspace/     tool registry (26 tools), read models
+  workspace/     tool registry (27 tools), read models
   skills/        collections_sweep, month_end_close, cash_shortfall_response, growth_plan
   growth/        connectors, knowledge graph, growth analysis, brain view, daily briefing (agent team)
   reports/       weekly report
   retrieval/     chunker, query planner, document retriever, fusion/rerank, GraphRAG, retrieve service
+  graph/         stored knowledge graph: ontology builder, diff sync, Neo4j / Postgres stores, queries
   search/        indexing and hybrid search
   memory/        long-term memory
   feedback/      learning from approvals and edits

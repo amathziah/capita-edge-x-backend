@@ -67,3 +67,52 @@ export const getWeeklyReport = async (req, res) => {
     const playbook = await playbookService.getSafe(req.user.organizationId);
     res.json({ ...(await buildWeeklyReport(req.user.organizationId, { offset: req.query.offset ?? 1, llm, playbook })), asOf: currentAsOf() });
 };
+
+/**
+ * Stored knowledge graph (kg_nodes / kg_edges).
+ *   GET  /ai/graph                     sync state + counts by type
+ *   POST /ai/graph/sync                rebuild now (writes only changes)
+ *   GET  /ai/graph/search?q=           entities mentioned in a question or name
+ *   GET  /ai/graph/entity?key=&depth=  a node, its facts and its k-hop neighbourhood
+ *   GET  /ai/graph/path?from=&to=      how two entities connect
+ * Read-only except /sync; organization comes from the authenticated request only.
+ */
+export const getGraphState = async (req, res) => {
+    const orgId = req.user.organizationId;
+    const [{ getGraphStore }, { autoSyncAllowed }] = await Promise.all([import('../graph/store.js'), import('../graph/kgSync.service.js')]);
+    const store = await getGraphStore();
+    const state = await store.state(orgId);
+    res.json({ store: store.kind, syncEnabled: autoSyncAllowed(orgId), state, nodesByType: state ? await store.countsByType(orgId) : {} });
+};
+
+export const syncGraph = async (req, res) => {
+    const { syncKnowledgeGraph, autoSyncAllowed } = await import('../graph/kgSync.service.js');
+    if (!autoSyncAllowed(req.user.organizationId)) throw new APIError('Knowledge graph sync is not enabled for this organization (KG_SYNC_ORGS).', 403);
+    res.json(await syncKnowledgeGraph(req.user.organizationId));
+};
+
+export const searchGraph = async (req, res) => {
+    const q = String(req.query.q || '').slice(0, 300);
+    if (!q.trim()) throw new APIError('q is required', 400);
+    const { searchEntities } = await import('../graph/kgQuery.service.js');
+    res.json({ results: await searchEntities(req.user.organizationId, q, { limit: 10 }) });
+};
+
+export const getGraphEntity = async (req, res) => {
+    const key = String(req.query.key || '').slice(0, 300);
+    if (!key) throw new APIError('key is required', 400);
+    const depth = Math.min(Math.max(Number(req.query.depth) || 1, 1), 2);
+    const { describeEntity, neighborhood } = await import('../graph/kgQuery.service.js');
+    const entity = await describeEntity(req.user.organizationId, key);
+    if (!entity) throw new APIError('Entity not found', 404);
+    const sub = await neighborhood(req.user.organizationId, [key], { depth, limit: 300 });
+    res.json({ entity, neighborhood: sub, asOf: currentAsOf() });
+};
+
+export const getGraphPath = async (req, res) => {
+    const from = String(req.query.from || '').slice(0, 300);
+    const to = String(req.query.to || '').slice(0, 300);
+    if (!from || !to) throw new APIError('from and to are required', 400);
+    const { exploreKnowledgeGraph } = await import('../graph/kgQuery.service.js');
+    res.json(await exploreKnowledgeGraph(req.user.organizationId, { entity: from, relatedTo: to }));
+};

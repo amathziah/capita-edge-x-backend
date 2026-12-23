@@ -8,6 +8,25 @@ import { toDecimal } from '../../../core/lib/financialMath.js';
  */
 
 const SKILL_ID = 'month_end_close';
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+/**
+ * The first calendar month a question names ('November 2026', 'Nov', '2026-11')
+ * that is not the current month, as 'YYYY-MM'; null otherwise. This skill only
+ * summarises the current month, quarter to date or the last three months.
+ */
+export function namedOtherMonth(query, now = clockNow()) {
+    const s = String(query || '').toLowerCase();
+    const current = now.toISOString().slice(0, 7);
+    const found = [];
+    for (const m of s.matchAll(/\b(20\d\d)-(0[1-9]|1[0-2])\b/g)) found.push(`${m[1]}-${m[2]}`);
+    for (const m of s.matchAll(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)(?:[a-z]*)\.?(?:,?\s+(20\d\d))?\b/g)) {
+        if (m[1] === 'may' && !m[2]) continue;   // "may" is usually the verb
+        const year = m[2] || now.getUTCFullYear();
+        found.push(`${year}-${String(MONTHS.indexOf(m[1].slice(0, 3)) + 1).padStart(2, '0')}`);
+    }
+    return found.find((ym) => ym !== current) || null;
+}
 
 function getPeriod(context = {}) {
     const query = String(context.query || '');
@@ -24,6 +43,10 @@ function getPeriod(context = {}) {
     if (requestedQuarter && (Number(requestedQuarter[1]) !== currentQuarter
         || (requestedYear && Number(requestedYear[0]) !== now.getUTCFullYear()))) {
         return { type: 'unsupported', label: `Q${requestedQuarter[1]} ${now.getUTCFullYear()}` };
+    }
+    const other = namedOtherMonth(query, now);
+    if (other) {
+        return { type: 'unsupported', label: new Date(`${other}-01T00:00:00Z`).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }) };
     }
     const isQuarter = /\bquarter\b|\bq[1-4]\b/i.test(query);
     if (isQuarter) {

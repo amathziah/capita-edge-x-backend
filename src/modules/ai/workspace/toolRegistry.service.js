@@ -178,6 +178,13 @@ const TOOL_DEFINITIONS = {
         category: 'knowledge',
         supportsSemanticSearch: true
     },
+    explore_knowledge_graph: {
+        id: 'explore_knowledge_graph',
+        label: 'Knowledge Graph',
+        description: 'Explores the stored knowledge graph of the whole ledger: customers, invoices, products, payments, vendors, expenses and expense categories, GST/TDS filings and filing types, cities, states and months, and the links between them. Give an entity (a customer, vendor, product, invoice number, state or city, filing form such as GSTR-3B, expense category, or a month such as "Nov 2026") to get facts computed from its connections; add related_to to find how two entities connect (e.g. a vendor and a product, or two customers). Use for cross-domain questions ("what did we spend with X", "which customers are in Maharashtra", "what happened in November", "how is A connected to B").',
+        uiComponent: null,
+        category: 'knowledge'
+    },
     get_weekly_report: {
         id: 'get_weekly_report',
         label: 'Weekly Report',
@@ -288,6 +295,14 @@ class AIToolRegistryService {
                     focus: { type: 'string', enum: ['auto', 'documents', 'graph', 'segments'], description: 'auto (default) routes by the question; documents = policies and notes only; graph = named customers/products; segments = customer communities.' }
                 },
                 required: ['query']
+            },
+            explore_knowledge_graph: {
+                type: 'object',
+                properties: {
+                    entity: { type: 'string', description: 'The entity as the user named it, e.g. "Bharat Packaging", "GSTR-3B", "Maharashtra", "Nov 2026", "INV-1042".' },
+                    related_to: { type: 'string', description: 'Optional second entity: returns the shortest connection between the two.' }
+                },
+                required: ['entity']
             },
             get_weekly_report: {
                 type: 'object',
@@ -413,6 +428,11 @@ class AIToolRegistryService {
             case 'get_knowledge_base': {
                 const { searchKnowledgeAdvanced } = await import('../retrieval/docRetriever.js');
                 return searchKnowledgeAdvanced(organizationId, args.query || context.query || '', { llm: context.callLLM || null });
+            }
+            case 'explore_knowledge_graph': {
+                const { exploreKnowledgeGraph } = await import('../graph/kgQuery.service.js');
+                const result = await exploreKnowledgeGraph(organizationId, { entity: args.entity || context.query || '', relatedTo: args.related_to || null });
+                return { data: result, meta: { source: 'kg_nodes/kg_edges', available: result.available } };
             }
             case 'retrieve_context': {
                 const { retrieveContext } = await import('../retrieval/retrieve.service.js');

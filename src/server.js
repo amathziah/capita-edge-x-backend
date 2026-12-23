@@ -9,6 +9,7 @@ import { fileURLToPath } from 'url';
 import { errorHandler, notFoundHandler } from './core/middleware/errorHandler.js';
 import { authenticateUser } from './core/middleware/auth.js';
 import { orgClockMiddleware } from './core/clock/orgClock.js';
+import { graphSyncMiddleware } from './modules/ai/graph/kgSync.service.js';
 import { sanitizeInput } from './core/middleware/validation.js';
 import redisService from './core/services/redis.service.js';
 
@@ -114,6 +115,7 @@ export const createApp = () => {
     });
     // Org clock: demo orgs seeded from historical data read it "as of" their dataset's last day.
     app.use('/api/', orgClockMiddleware);
+    app.use('/api/', graphSyncMiddleware); // after a successful ledger write, re-sync the stored knowledge graph (debounced)
 
     // Mount Routes
     app.use('/api/auth', authRoutes);

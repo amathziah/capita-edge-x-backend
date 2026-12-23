@@ -21,7 +21,7 @@ sequenceDiagram
     else tool loop
         O->>M: recall relevant memories
         loop up to 8 turns
-            O->>G: system prompt + history + 26 tool declarations
+            O->>G: system prompt + history + 27 tool declarations
             G-->>O: function calls
             O->>T: run calls in parallel (memoised reads)
             T-->>O: {data, meta}

@@ -181,7 +181,7 @@ const TOOL_DEFINITIONS = {
     explore_knowledge_graph: {
         id: 'explore_knowledge_graph',
         label: 'Knowledge Graph',
-        description: 'Explores the stored knowledge graph of the whole ledger: customers, invoices, products, payments, vendors, expenses and expense categories, GST/TDS filings and filing types, cities, states and months, and the links between them. Give an entity (a customer, vendor, product, invoice number, state or city, filing form such as GSTR-3B, expense category, or a month such as "Nov 2026") to get facts computed from its connections; add related_to to find how two entities connect (e.g. a vendor and a product, or two customers). Use for cross-domain questions ("what did we spend with X", "which customers are in Maharashtra", "what happened in November", "how is A connected to B").',
+        description: 'Explores the knowledge graph of the whole ledger: customers, invoices, products, payments, vendors, expenses and expense categories, GST/TDS filings and filing types, cities, states and months, and the links between them. Give an entity (a customer, vendor, product, invoice number, state or city, filing form such as GSTR-3B, expense category, or a month such as "Nov 2026") to get facts computed from its connections; add related_to to find how two entities connect (e.g. a vendor and a product, or two customers). Use for cross-domain questions ("what did we spend with X", "which customers are in Maharashtra", "what happened in November", "how is A connected to B").',
         uiComponent: null,
         category: 'knowledge'
     },
@@ -432,7 +432,7 @@ class AIToolRegistryService {
             case 'explore_knowledge_graph': {
                 const { exploreKnowledgeGraph } = await import('../graph/kgQuery.service.js');
                 const result = await exploreKnowledgeGraph(organizationId, { entity: args.entity || context.query || '', relatedTo: args.related_to || null });
-                return { data: result, meta: { source: 'kg_nodes/kg_edges', available: result.available } };
+                return { data: result, meta: { source: 'ledger_graph', available: result.available } };
             }
             case 'retrieve_context': {
                 const { retrieveContext } = await import('../retrieval/retrieve.service.js');

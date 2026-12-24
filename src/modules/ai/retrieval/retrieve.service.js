@@ -32,7 +32,7 @@ function graphKey(graph) {
 
 const STORED_TYPES = ['vendor', 'state', 'city', 'filing_type', 'expense_category', 'product_category'];
 
-/** Facts from the stored knowledge graph for vendors, places, filings, categories and months named in the question. */
+/** Facts from the ledger knowledge graph for vendors, places, filings, categories and months named in the question. */
 async function storedGraphFacts(organizationId, q) {
     const kg = await import('../graph/kgQuery.service.js');
     const state = await kg.graphState(organizationId);
@@ -64,7 +64,7 @@ export async function retrieveContext(organizationId, query, { llm = null, conte
     const [docs, memories, stored] = await Promise.all([
         routes.docs ? retrieveDocuments(organizationId, { query: q, variants: [...plan.rewrites, plan.keywords.join(' ')], hyde: plan.hyde, llm, limit: linked.length && !docQuestion ? 2 : limit, relevantOnly: true, keepAtLeast: docQuestion ? 2 : 0 }).catch((e) => ({ passages: [], mode: 'error', error: e.message })) : null,
         routes.memory ? aiMemoryService.recall({ organizationId, userId: context.userId || null, query: q, limit: 4 }).catch(() => []) : [],
-        // Stored ledger graph: entity types the in-memory growth graph does not hold.
+        // Ledger graph: entity types the growth graph does not hold.
         routes.graphLocal !== false ? storedGraphFacts(organizationId, q).catch(() => ({ entities: [], facts: [] })) : { entities: [], facts: [] }
     ]);
 
@@ -126,7 +126,7 @@ export async function retrieveContext(organizationId, query, { llm = null, conte
                 docMode: docs?.mode || 'skipped',
                 reranked: Boolean(docs?.reranked),
                 routes,
-                linkedEntities: [...linked.map((e) => ({ label: e.label, type: e.type, via: e.via })), ...stored.entities.map((e) => ({ label: e.label, type: e.type, via: 'stored_graph' }))],
+                linkedEntities: [...linked.map((e) => ({ label: e.label, type: e.type, via: e.via })), ...stored.entities.map((e) => ({ label: e.label, type: e.type, via: 'ledger_graph' }))],
                 counts: { documents: docItems.length, graphFacts: factItems.length, communities: commItems.length, memories: memItems.length },
                 tokens: used,
                 ms: Date.now() - started

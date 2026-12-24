@@ -32,7 +32,6 @@
         "helmet": "^8.1.0",
         "ioredis": "^5.4.2",
         "multer": "^2.0.2",
-        "neo4j-driver": "^5.28.3",
         "nodemailer": "^7.0.13",
         "opossum": "^8.1.4",
         "pdfkit": "^0.17.2",

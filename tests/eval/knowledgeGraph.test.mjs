@@ -1,15 +1,13 @@
 /**
- * Stored knowledge graph: builder, diff sync, queries. Offline: a small
- * in-memory fake of the Supabase query builder stands in for Postgres.
+ * Ledger knowledge graph: builder, in-memory store, queries and cache. Offline.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { buildLedgerGraph, filingTypeOf, KG_NODE, KG_EDGE } = await import('../../src/modules/ai/graph/ledgerGraph.js');
-const { diffGraph, hashOf, syncKnowledgeGraph, autoSyncAllowed, __test } = await import('../../src/modules/ai/graph/kgSync.service.js');
+const { buildLedgerGraph, filingTypeOf } = await import('../../src/modules/ai/graph/ledgerGraph.js');
+const { createMemoryStore, getLedgerGraph, invalidateLedgerGraph, ledgerGraphMiddleware, __test } = await import('../../src/modules/ai/graph/store.js');
 const { scoreLabel, monthKeysIn, findPath, pathSentence, describeEntity, exploreKnowledgeGraph } = await import('../../src/modules/ai/graph/kgQuery.service.js');
 const { runWithAsOf } = await import('../../src/core/clock/orgClock.js');
-const { createPostgresStore } = await import('../../src/modules/ai/graph/stores/postgresStore.js');
 
 const ORG = '00000000-0000-0000-0000-000000000001';
 
@@ -50,69 +48,20 @@ function ledger() {
     };
 }
 
-// ---- Minimal fake of the supabase-js query builder ----------------------------------------
-function fakeDb(seed = {}) {
-    const tables = { kg_nodes: [], kg_edges: [], kg_sync_state: [], ...seed };
-    const pk = { kg_nodes: ['organization_id', 'node_key'], kg_edges: ['organization_id', 'src_key', 'type', 'dst_key'], kg_sync_state: ['organization_id'] };
-    const calls = { upserted: {}, deleted: {} };
-    class Q {
-        constructor(t) { this.t = t; this.filters = []; this.op = 'select'; this.lim = Infinity; this.from0 = 0; }
-        select() { return this; }
-        eq(c, v) { this.filters.push((r) => r[c] === v); return this; }
-        in(c, vs) { const s = new Set(vs); this.filters.push((r) => s.has(r[c])); return this; }
-        ilike(c, v) { this.filters.push((r) => String(r[c]).toLowerCase() === String(v).toLowerCase()); return this; }
-        textSearch(c, q) { const toks = q.split('|').map((x) => x.trim().toLowerCase()); this.filters.push((r) => toks.some((t) => String(r.label).toLowerCase().includes(t))); return this; }
-        order() { return this; }
-        limit(n) { this.lim = n; return this; }
-        range(a, b) { this.from0 = a; this.lim = b - a + 1; return this; }
-        maybeSingle() { this.single = true; return this; }
-        delete() { this.op = 'delete'; return this; }
-        rows() { return (tables[this.t] || []).filter((r) => this.filters.every((f) => f(r))); }
-        then(res, rej) {
-            try {
-                if (this.op === 'delete') {
-                    const kill = new Set(this.rows());
-                    tables[this.t] = tables[this.t].filter((r) => !kill.has(r));
-                    calls.deleted[this.t] = (calls.deleted[this.t] || 0) + kill.size;
-                    if (this.t === 'kg_nodes') {   // ON DELETE CASCADE
-                        const gone = new Set([...kill].map((r) => r.node_key));
-                        tables.kg_edges = tables.kg_edges.filter((e) => !gone.has(e.src_key) && !gone.has(e.dst_key));
-                    }
-                    return Promise.resolve({ data: null, error: null }).then(res, rej);
-                }
-                const out = this.rows().slice(this.from0, this.from0 + this.lim);
-                return Promise.resolve({ data: this.single ? out[0] || null : out, error: null }).then(res, rej);
-            } catch (e) { return Promise.reject(e).then(res, rej); }
-        }
-    }
+function memory(data = ledger()) {
+    const g = buildLedgerGraph(data);
+    return { g, store: createMemoryStore({ graphFor: async () => g }) };
+}
+
+/** Just enough of supabase-js for loadLedger: from().select().eq().range() / maybeSingle(). */
+function ledgerDb(data, counter) {
+    const table = { organizations: [data.organization], organization_configs: [data.config], customers: data.customers, invoices: data.invoices,
+        invoice_items: data.items, products: data.products, payments: data.payments, expenses: data.expenses, compliance_tasks: data.compliance, recurring_invoices: data.recurring };
     return {
-        tables, calls,
         from(t) {
-            const q = new Q(t);
-            q.upsert = (rows) => {
-                const list = Array.isArray(rows) ? rows : [rows];
-                tables[t] = tables[t] || [];
-                for (const row of list) {
-                    const i = tables[t].findIndex((r) => pk[t].every((k) => r[k] === row[k]));
-                    if (i >= 0) tables[t][i] = { ...tables[t][i], ...row }; else tables[t].push({ ...row });
-                }
-                calls.upserted[t] = (calls.upserted[t] || 0) + list.length;
-                return Promise.resolve({ data: null, error: null });
-            };
+            if (t === 'customers') counter.loads++;
+            const q = { select: () => q, eq: () => q, range: (a, b) => Promise.resolve({ data: (table[t] || []).slice(a, b + 1), error: null }), maybeSingle: () => Promise.resolve({ data: (table[t] || [])[0] || null }) };
             return q;
-        },
-        async rpc(name, args) {
-            assert.equal(name, 'kg_neighborhood');
-            const seen = new Map(args.p_start.map((k) => [k, 0]));
-            let frontier = [...args.p_start];
-            for (let d = 1; d <= args.p_depth; d++) {
-                const next = [];
-                for (const e of tables.kg_edges.filter((x) => x.organization_id === args.p_org)) {
-                    for (const [a, b] of [[e.src_key, e.dst_key], [e.dst_key, e.src_key]]) if (frontier.includes(a) && !seen.has(b)) { seen.set(b, d); next.push(b); }
-                }
-                frontier = next;
-            }
-            return { data: [...seen].map(([node_key, depth]) => ({ node_key, depth })), error: null };
         }
     };
 }
@@ -149,43 +98,6 @@ test('ledger graph: filing types are parsed from the task text', () => {
     assert.equal(filingTypeOf({ type: 'income_tax', description: 'Pay advance tax instalment' }), 'Advance tax');
 });
 
-test('diff sync: first run writes everything, a re-run writes nothing, a change writes only what changed', async () => {
-    const db = fakeDb();
-    const first = await syncKnowledgeGraph(ORG, { store: createPostgresStore(db), ledger: ledger() });
-    assert.equal(first.change.nodesUpserted, first.nodeCount);
-    assert.equal(first.change.edgesUpserted, first.edgeCount);
-    assert.equal(db.tables.kg_nodes.length, first.nodeCount);
-    assert.equal(db.tables.kg_sync_state[0].status, 'ok');
-
-    const second = await syncKnowledgeGraph(ORG, { store: createPostgresStore(db), ledger: ledger() });
-    assert.deepEqual(second.change, { nodesUpserted: 0, edgesUpserted: 0, nodesDeleted: 0, edgesDeleted: 0 });
-
-    // A new payment on INV-1002 and the rent expense deleted.
-    const next = ledger();
-    next.invoices[1].amount_paid = 1000;
-    next.payments.push({ id: 'pay2', invoiceId: 'i2', amount: 1000, date: '2026-12-15', payment_mode: 'NEFT' });
-    next.expenses = next.expenses.filter((e) => e.id !== 'e2');
-    const third = await syncKnowledgeGraph(ORG, { store: createPostgresStore(db), ledger: next });
-    // payment node + invoice node changed; Dec month exists already. Rent expense, its vendor and its category go.
-    assert.equal(third.change.nodesUpserted, 2);
-    assert.equal(third.change.nodesDeleted, 3);
-    assert.equal(third.change.edgesUpserted, 3, 'SETTLES, PAID, RECEIVED_IN for the new payment');
-    assert.ok(!db.tables.kg_nodes.some((n) => n.node_key === 'vendor:lakshmi estates'));
-    assert.ok(!db.tables.kg_edges.some((e) => e.src_key === 'expense:e2'), 'cascade removed its edges');
-    assert.equal(db.tables.kg_nodes.length, third.nodeCount);
-    assert.equal(db.tables.kg_edges.length, third.edgeCount);
-});
-
-test('diff: hashes ignore key order and missing fields', () => {
-    assert.equal(hashOf({ a: 1, b: { c: 2, d: 3 } }), hashOf({ b: { d: 3, c: 2 }, a: 1 }));
-    const g = buildLedgerGraph(ledger());
-    const stored = new Map([...g.nodes.values()].map((n) => [n.key, hashOf({ t: n.type, l: n.label, p: n.props })]));
-    const storedE = new Map([...g.edges.values()].map((e) => [`${e.src}|${e.type}|${e.dst}`, hashOf(e.props)]));
-    stored.set('customer:ghost', 'x');
-    const d = diffGraph(g, stored, storedE);
-    assert.deepEqual([d.nodeRows.length, d.edgeRows.length, d.deleteNodes], [0, 0, ['customer:ghost']]);
-});
-
 test('entity linking helpers: full names beat partial matches; months parse in several forms', () => {
     assert.ok(scoreLabel('what did we spend with Bharat Packaging?', 'Bharat Packaging') >= 1);
     assert.ok(scoreLabel('how much went to Bharat?', 'Bharat Packaging') < 1);
@@ -195,68 +107,91 @@ test('entity linking helpers: full names beat partial matches; months parse in s
 });
 
 test('path: shortest connection through shared products, never through hub nodes', async () => {
-    const db = fakeDb();
-    await syncKnowledgeGraph(ORG, { store: createPostgresStore(db), ledger: ledger() });
-    const p = await findPath(ORG, 'customer:c1', 'customer:c2', { store: createPostgresStore(db), edgesFn: null });
+    const { store, g } = memory();
+    const p = await findPath(ORG, 'customer:c1', 'customer:c2', { store });
     assert.equal(p.found, true);
     assert.deepEqual(p.path, ['customer:c1', 'product:p1', 'customer:c2']);
-    const labels = new Map(db.tables.kg_nodes.map((n) => [n.node_key, n.label]));
+    const labels = new Map([...g.nodes.values()].map((n) => [n.key, n.label]));
     assert.equal(pathSentence(p.path, p.edges, labels), 'Asha Traders —BOUGHT→ Heart T-light Holder ←BOUGHT— Mumbai Gifts');
 
-    // c2 and c3 share only a state (a hub) → the path goes through their invoices' shared state? No: hubs are not walked.
-    const viaHub = await findPath(ORG, 'customer:c1', 'customer:c3', { store: createPostgresStore(db), edgesFn: null });
+    // Asha and Pune Decor share only hubs (months, states), which are not walked.
+    // Mumbai Gifts and Pune Decor share a state, but meeting at a hub does not count as a connection.
+    const sameState = await findPath(ORG, 'customer:c2', 'customer:c3', { store });
+    assert.ok(!sameState.path.includes('state:maharashtra'));
+    const viaHub = await findPath(ORG, 'customer:c1', 'customer:c3', { store });
     assert.equal(viaHub.found, false, 'Asha and Pune Decor share no product, vendor or invoice');
 
-    const vendorToCustomer = await findPath(ORG, 'vendor:bharat packaging', 'customer:c2', { store: createPostgresStore(db), edgesFn: null });
+    const vendorToCustomer = await findPath(ORG, 'vendor:bharat packaging', 'customer:c2', { store });
     assert.deepEqual(vendorToCustomer.path, ['vendor:bharat packaging', 'product:p1', 'customer:c2']);
 });
 
 test('describe: facts are computed from neighbours; overdue uses the org clock at read time', async () => {
-    const db = fakeDb();
-    await syncKnowledgeGraph(ORG, { store: createPostgresStore(db), ledger: ledger() });
-    const v = await describeEntity(ORG, 'vendor:bharat packaging', { store: createPostgresStore(db) });
+    const { store } = memory();
+    const v = await describeEntity(ORG, 'vendor:bharat packaging', { store });
     assert.equal(v.data.spent, 5000);
     assert.equal(v.data.productsSupplied, 1);
     assert.match(v.facts[0], /1 expense\(s\) totalling ₹5,000 \(GST ₹900\)/);
 
-    const st = await describeEntity(ORG, 'state:maharashtra', { store: createPostgresStore(db) });
+    const st = await describeEntity(ORG, 'state:maharashtra', { store });
     assert.equal(st.data.customers, 2);
     assert.equal(st.data.invoicesSupplied, 2);
 
-    const m = await describeEntity(ORG, 'month:2026-11', { store: createPostgresStore(db) });
+    const m = await describeEntity(ORG, 'month:2026-11', { store });
     assert.deepEqual([m.data.invoiced, m.data.collected, m.data.spent], [3540, 1180, 70000]);
 
-    const before = await runWithAsOf('2026-12-05', () => describeEntity(ORG, 'customer:c2', { store: createPostgresStore(db) }));
-    const after = await runWithAsOf('2026-12-20', () => describeEntity(ORG, 'customer:c2', { store: createPostgresStore(db) }));
+    const before = await runWithAsOf('2026-12-05', () => describeEntity(ORG, 'customer:c2', { store }));
+    const after = await runWithAsOf('2026-12-20', () => describeEntity(ORG, 'customer:c2', { store }));
     assert.equal(before.data.overdueInvoices, 0);
     assert.equal(after.data.overdueInvoices, 1);
     assert.match(after.facts[1], /₹2,360 overdue \(oldest 10 days\)/);
 
-    const ft = await runWithAsOf('2026-12-24', () => describeEntity(ORG, 'filing_type:gstr-3b', { store: createPostgresStore(db) }));
+    const ft = await runWithAsOf('2026-12-24', () => describeEntity(ORG, 'filing_type:gstr-3b', { store }));
     assert.equal(ft.data.overdue, 1);
 });
 
-test('explore: links names, describes them and connects two entities; unbuilt graph says so', async () => {
-    const empty = await exploreKnowledgeGraph(ORG, { entity: 'Asha', store: createPostgresStore(fakeDb()) });
+test('explore: links names, describes them and connects two entities; an empty ledger says so', async () => {
+    const empty = await exploreKnowledgeGraph(ORG, { entity: 'Asha', store: createMemoryStore({ graphFor: async () => buildLedgerGraph({}) }) });
     assert.equal(empty.available, false);
 
-    const db = fakeDb();
-    await syncKnowledgeGraph(ORG, { store: createPostgresStore(db), ledger: ledger() });
-    const r = await exploreKnowledgeGraph(ORG, { entity: 'How much did we spend with Bharat Packaging?', store: createPostgresStore(db) });
+    const { store } = memory();
+    const r = await exploreKnowledgeGraph(ORG, { entity: 'How much did we spend with Bharat Packaging?', store });
     assert.equal(r.entities[0].key, 'vendor:bharat packaging');
-    const link = await exploreKnowledgeGraph(ORG, { entity: 'Bharat Packaging', relatedTo: 'Mumbai Gifts', store: createPostgresStore(db) });
+    const link = await exploreKnowledgeGraph(ORG, { entity: 'Bharat Packaging', relatedTo: 'Mumbai Gifts', store });
     assert.equal(link.path.hops, 2);
     assert.match(link.path.sentence, /Bharat Packaging \(vendor\) ←SUPPLIED_BY— Heart T-light Holder \(product\) ←BOUGHT— Mumbai Gifts \(customer\)/);
 });
 
-test('auto sync: write routes only, and the KG_SYNC_ORGS allowlist', () => {
+test('cache: one ledger load per org within the TTL; a successful write drops it', async () => {
+    const counter = { loads: 0 };
+    const db = ledgerDb(ledger(), counter);
+    const org = 'cache-test-org';
+    const a = await getLedgerGraph(org, { db });
+    const b = await getLedgerGraph(org, { db });
+    assert.equal(a, b);
+    assert.equal(counter.loads, 1);
+    assert.equal(a.nodes.get('vendor:bharat packaging').label, 'Bharat Packaging');
+
+    // The middleware invalidates after a 2xx write, not after reads or failed writes.
+    const fire = (method, url, status) => {
+        const handlers = {};
+        const res = { statusCode: status, on: (ev, fn) => { handlers[ev] = fn; } };
+        ledgerGraphMiddleware({ method, originalUrl: url, user: { organizationId: org } }, res, () => {});
+        handlers.finish?.();
+    };
+    fire('GET', '/api/invoices', 200);
+    fire('POST', '/api/payments', 500);
+    assert.ok(__test.cache.has(org));
+    fire('POST', '/api/payments', 201);
+    assert.ok(!__test.cache.has(org));
+    await getLedgerGraph(org, { db });
+    assert.equal(counter.loads, 2);
+    invalidateLedgerGraph(org);
+});
+
+test('cache: write routes only', () => {
     const re = __test.WRITE_PATH;
     for (const ok of ['/api/invoices', '/api/payments/123', '/api/expenses?x=1', '/api/ai/actions/execute', '/api/ai/skills/collections_sweep/send']) assert.ok(re.test(ok), ok);
     for (const no of ['/api/ai/chat', '/api/invoicesx', '/api/ai/brain', '/api/reports']) assert.ok(!re.test(no), no);
-    assert.equal(autoSyncAllowed('a', {}), false, 'off unless enabled: the store may be an external service');
-    assert.equal(autoSyncAllowed('a', { KG_SYNC_ORGS: 'all' }), true);
-    assert.equal(autoSyncAllowed('a', { KG_SYNC_ORGS: 'b,a' }), true);
-    assert.equal(autoSyncAllowed('c', { KG_SYNC_ORGS: 'b,a' }), false);
 });
 
 test('month_end_close declines named months it cannot summarise (router sends them to the graph)', async () => {

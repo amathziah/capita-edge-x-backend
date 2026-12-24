@@ -1,0 +1,31 @@
+flowchart LR
+    subgraph SRC["Supabase (read-only)"]
+        direction TB
+        L1["customers · invoices · items · products"]
+        L2["payments · expenses · compliance · recurring"]
+    end
+
+    subgraph BUILD["Graph builder"]
+        direction TB
+        B["Typed graph<br/>15 node types · 17 relationship types<br/>(pure function, stable keys)"]
+        C["Per-org cache<br/>10 min, dropped on writes"]
+        B --> C
+    end
+
+    subgraph Q["Queries (code, no LLM)"]
+        direction TB
+        S["Entity search<br/>names · IDs · months · invoice numbers"]
+        F["Entity facts<br/>computed from neighbours"]
+        P["Shortest path<br/>hubs never walked through"]
+    end
+
+    subgraph USE["Agent use"]
+        direction TB
+        T["explore_knowledge_graph"]
+        R["retrieve_context<br/>G# facts"]
+    end
+
+    WRITE["Ledger write"] -.->|invalidate| C
+    SRC --> BUILD
+    BUILD --> Q
+    Q --> USE

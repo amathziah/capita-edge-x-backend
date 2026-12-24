@@ -1,5 +1,5 @@
 /**
- * Reading the stored knowledge graph.
+ * Querying the ledger knowledge graph (see store.js: built in memory, cached per org).
  *
  *   searchEntities   question / name → nodes (full-text on labels + exact-name scoring + month/invoice parsing)
  *   neighborhood     k-hop subgraph through the kg_neighborhood SQL function
@@ -148,7 +148,7 @@ export async function findPath(orgId, fromKey, toKey, { maxDepth = 4, store = nu
         const next = [];
         for (const e of edges) {
             for (const [a, b] of [[e.src_key, e.dst_key], [e.dst_key, e.src_key]]) {
-                if (!expand.includes(a) || parents[side].has(b)) continue;
+                if (!expand.includes(a) || parents[side].has(b) || isHub(b)) continue;   // hubs are neither walked through nor met at
                 parents[side].set(b, { via: a, edge: e });
                 next.push(b);
                 if (parents[1 - side].has(b)) return assemble(b, parents);
@@ -355,10 +355,10 @@ export async function describeEntity(orgId, key, { store = null, money = null } 
 export async function exploreKnowledgeGraph(orgId, { entity = '', relatedTo = null, limit = 3, store = null } = {}) {
     const db = await S(store);
     const state = await graphState(orgId, db);
-    if (!state || !state.node_count) return { available: false, reason: 'The knowledge graph has not been built for this organization yet.' };
+    if (!state || !state.node_count) return { available: false, reason: 'The ledger has no records to build a knowledge graph from yet.' };
     const resolve = async (text) => (/^[a-z_]+:/.test(String(text)) ? [{ key: String(text), via: 'key' }] : searchEntities(orgId, text, { store: db, limit }));
     const first = await resolve(entity);
-    const base = { available: true, syncedAt: state.synced_at, nodeCount: state.node_count, edgeCount: state.edge_count };
+    const base = { available: true, builtAt: state.built_at, nodeCount: state.node_count, edgeCount: state.edge_count };
     if (!first.length) {
         const known = await db.listLabels(orgId, [KG_NODE.VENDOR, KG_NODE.EXPENSE_CATEGORY, KG_NODE.PRODUCT_CATEGORY, KG_NODE.FILING_TYPE, KG_NODE.STATE, KG_NODE.CITY]);
         return { ...base, entities: [], note: 'No entity in the knowledge graph matches that name. Retry with one of the known names below (e.g. a category instead of a synonym).', known };

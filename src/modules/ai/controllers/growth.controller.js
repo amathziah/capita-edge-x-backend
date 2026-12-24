@@ -69,26 +69,18 @@ export const getWeeklyReport = async (req, res) => {
 };
 
 /**
- * Stored knowledge graph (kg_nodes / kg_edges).
- *   GET  /ai/graph                     sync state + counts by type
- *   POST /ai/graph/sync                rebuild now (writes only changes)
- *   GET  /ai/graph/search?q=           entities mentioned in a question or name
- *   GET  /ai/graph/entity?key=&depth=  a node, its facts and its k-hop neighbourhood
- *   GET  /ai/graph/path?from=&to=      how two entities connect
- * Read-only except /sync; organization comes from the authenticated request only.
+ * Ledger knowledge graph (built in memory from the ledger, cached per org, dropped on writes).
+ *   GET /ai/graph                     counts by type
+ *   GET /ai/graph/search?q=           entities mentioned in a question or name
+ *   GET /ai/graph/entity?key=&depth=  a node, its facts and its k-hop neighbourhood
+ *   GET /ai/graph/path?from=&to=      how two entities connect
+ * Read-only and model-free; organization comes from the authenticated request only.
  */
 export const getGraphState = async (req, res) => {
-    const orgId = req.user.organizationId;
-    const [{ getGraphStore }, { autoSyncAllowed }] = await Promise.all([import('../graph/store.js'), import('../graph/kgSync.service.js')]);
+    const { getGraphStore } = await import('../graph/store.js');
     const store = await getGraphStore();
-    const state = await store.state(orgId);
-    res.json({ store: store.kind, syncEnabled: autoSyncAllowed(orgId), state, nodesByType: state ? await store.countsByType(orgId) : {} });
-};
-
-export const syncGraph = async (req, res) => {
-    const { syncKnowledgeGraph, autoSyncAllowed } = await import('../graph/kgSync.service.js');
-    if (!autoSyncAllowed(req.user.organizationId)) throw new APIError('Knowledge graph sync is not enabled for this organization (KG_SYNC_ORGS).', 403);
-    res.json(await syncKnowledgeGraph(req.user.organizationId));
+    const orgId = req.user.organizationId;
+    res.json({ state: await store.state(orgId), nodesByType: await store.countsByType(orgId), asOf: currentAsOf() });
 };
 
 export const searchGraph = async (req, res) => {

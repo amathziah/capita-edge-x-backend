@@ -49,8 +49,7 @@ router.put('/ai/playbook', metaLimiter, asyncHandler(aiController.savePlaybook))
 router.get('/ai/reports/weekly', aiLimiter, asyncHandler(aiController.getWeeklyReport)); // AI weekly report (≈1 model call per org per week)
 router.get('/ai/briefing', aiLimiter, asyncHandler(aiController.getDailyBriefing)); // Control Room daily plan (≈1 model call per org per day)
 router.get('/ai/brain', metaLimiter, asyncHandler(aiController.getCompanyBrain)); // Company brain: knowledge graph view (read-only, no LLM)
-router.get('/ai/graph', metaLimiter, asyncHandler(aiController.getGraphState)); // Stored knowledge graph (no LLM)
-router.post('/ai/graph/sync', aiLimiter, asyncHandler(aiController.syncGraph));
+router.get('/ai/graph', metaLimiter, asyncHandler(aiController.getGraphState)); // Ledger knowledge graph (in memory, no LLM)
 router.get('/ai/graph/search', metaLimiter, asyncHandler(aiController.searchGraph));
 router.get('/ai/graph/entity', metaLimiter, asyncHandler(aiController.getGraphEntity));
 router.get('/ai/graph/path', metaLimiter, asyncHandler(aiController.getGraphPath));

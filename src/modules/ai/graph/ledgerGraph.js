@@ -15,12 +15,12 @@
  *   month           time dimension, 'month:YYYY-MM'
  *   message         (optional) customer messages; customer SENT message
  *
- * Only stable facts are stored. Anything that depends on today's date
- * (overdue, days late so far, churn risk) is computed when the graph is read,
- * so a stored row never goes stale just because a day passed.
+ * Only stable facts go on nodes. Anything that depends on today's date
+ * (overdue, days late so far, churn risk) is computed when the graph is read
+ * with the org clock, so a cached graph never goes stale just because a day passed.
  *
  * Keys are readable and stable ('vendor:acme traders', 'month:2026-11'),
- * so a rebuild produces the same keys and the sync writes only real changes.
+ * so tools and citations can refer to the same entity across rebuilds.
  */
 
 export const KG_BUILDER_VERSION = 'ledger-v1';
